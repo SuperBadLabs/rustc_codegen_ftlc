@@ -960,11 +960,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let bp = self.val_as_ptr(bv, bl);
                 let ip = self.val_as_ptr(iv, il);
                 let ab = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, nbytes * 2, 16) };
-                unsafe {
-                    (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, ab, ap, nbytes, 16);
-                    let ab_hi = self.emit_ptr_add(ab, nbytes);
-                    (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, ab_hi, bp, nbytes, 16);
-                }
+                self.emit_memcopy(ab, ap, nbytes, 16);
+                let ab_hi = self.emit_ptr_add(ab, nbytes);
+                self.emit_memcopy(ab_hi, bp, nbytes, 16);
                 for i in 0..m {
                     let idx32 = self.emit_load(FtlcTy::I32, FtlcTy::I32, false, self.emit_ptr_add(ip, (i as i64) * 4), 4);
                     let idx64 = self.coerce_int(idx32, FtlcTy::I32, FtlcTy::I64, false);
@@ -1057,9 +1055,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (iv, il) = self.lower_operand(&args[1].node);
                 let (vv, vl) = self.lower_operand(&args[2].node);
                 let ap = self.val_as_ptr(av, al);
-                unsafe {
-                    (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst.ptr, ap, al.size.bytes() as i64, al.align.bytes() as u32);
-                }
+                self.emit_memcopy(dst.ptr, ap, al.size.bytes() as i64, al.align.bytes() as u32);
                 let (ii, it) = self.val_as_scalar(iv, il);
                 let (vi, vt) = self.val_as_scalar(vv, vl);
                 let (_, et, _) = self.simd_info(al);

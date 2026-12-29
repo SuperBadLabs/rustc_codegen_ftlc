@@ -361,6 +361,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
+    pub(crate) fn emit_memcopy(&self, dst: *mut FtlcInst, src: *mut FtlcInst, nbytes: i64, align: u32) {
+        // FTLC's ir/memory.cpp maps MemCopy align==64 -> Ty::V512 (AVX-512 vmovdqu64),
+        // align==32 -> Ty::V256 (AVX), and align>=128 -> broken stride. Clamp to target ISA.
+        let max_align = if self.cx.has_avx2 { 32 } else { 16 };
+        let clamped = align.min(max_align);
+        unsafe {
+            (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst, src, nbytes, clamped)
+        }
+    }
+
     pub(crate) fn emit_ptr_add(&self, ptr: *mut FtlcInst, byte_off: i64) -> *mut FtlcInst {
         if byte_off == 0 {
             return ptr;
@@ -694,9 +704,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 *param_idx += 1;
                 if let Some(dst) = slot {
                     if size > 0 {
-                        unsafe {
-                            (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst, src, size as i64, align);
-                        }
+                        self.emit_memcopy(dst, src, size as i64, align);
                     }
                 }
             }
@@ -984,9 +992,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             Val::ByRef(src) => {
                 let sz = layout.size.bytes();
                 if sz > 0 && src != dst {
-                    unsafe {
-                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst, src, sz as i64, align);
-                    }
+                    self.emit_memcopy(dst, src, sz as i64, align);
                 }
             }
         }
@@ -1415,9 +1421,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         }
                         if total <= 64 {
                             let align = elem_layout.align.bytes().max(1) as u32;
-                            unsafe {
-                                (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst_p, src_p, total as i64, align);
-                            }
+                            self.emit_memcopy(dst_p, src_p, total as i64, align);
                             return;
                         }
                     }
@@ -2990,14 +2994,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                     let v = self.emit_load(vty, vty, false, src_p, 1);
                                     self.emit_store(vty, dst_ref.ptr, v, dst_ref.layout.align.bytes().max(1) as u32);
                                 } else {
-                                    unsafe {
-                                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst_ref.ptr, src_p, sz as i64, 1);
-                                    }
+                                    self.emit_memcopy(dst_ref.ptr, src_p, sz as i64, 1);
                                 }
                             } else {
-                                unsafe {
-                                    (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst_ref.ptr, src_p, sz as i64, 1);
-                                }
+                                self.emit_memcopy(dst_ref.ptr, src_p, sz as i64, 1);
                             }
                         }
                         let tbb = self.bb_map[t.as_usize()];
@@ -3022,15 +3022,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                         self.emit_store(vty, dst_p, v, 1);
                                     } else {
                                         let src_p = self.val_as_ptr(val_v, val_l);
-                                        unsafe {
-                                            (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst_p, src_p, sz as i64, 1);
-                                        }
+                                        self.emit_memcopy(dst_p, src_p, sz as i64, 1);
                                     }
                                 } else {
                                     let src_p = self.val_as_ptr(val_v, val_l);
-                                    unsafe {
-                                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, dst_p, src_p, sz as i64, 1);
-                                    }
+                                    self.emit_memcopy(dst_p, src_p, sz as i64, 1);
                                 }
                             }
                             let tbb = self.bb_map[t.as_usize()];
@@ -3366,12 +3362,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         let tp = self.val_as_ptr(tv, tl);
                         let fp = self.val_as_ptr(fv, fl);
                         let p = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, c32, tp, fp) };
-                        unsafe {
-                            (self.api.emit_memcopy)(
-                                self.ftlc_fn, self.cur_bb, dst.ptr, p,
-                                dst.layout.size.bytes() as i64, dst.layout.align.bytes().max(1) as u32,
-                            );
-                        }
+                        self.emit_memcopy(
+                            dst.ptr, p,
+                            dst.layout.size.bytes() as i64, dst.layout.align.bytes().max(1) as u32,
+                        );
                     }
                 }
                 true
@@ -3567,11 +3561,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let align = elem_layout.align.bytes().max(1) as u32;
                 if sz > 0 {
                     let tmp = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, sz, align) };
-                    unsafe {
-                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, tmp, ap, sz, align);
-                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, ap, bp, sz, align);
-                        (self.api.emit_memcopy)(self.ftlc_fn, self.cur_bb, bp, tmp, sz, align);
-                    }
+                    self.emit_memcopy(tmp, ap, sz, align);
+                    self.emit_memcopy(ap, bp, sz, align);
+                    self.emit_memcopy(bp, tmp, sz, align);
                 }
                 true
             }

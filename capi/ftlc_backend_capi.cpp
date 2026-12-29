@@ -447,6 +447,9 @@ void ftlc_emit_memcopy(FtlcFn* f, FtlcBlock* b, FtlcInst* dst, FtlcInst* src, in
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::MemCopy, Ty::None);
     i->imm = nbytes;
+    // FTLC's ir/memory.cpp maps MemCopy align==64 -> Ty::V512 (AVX-512 vmovdqu64)
+    // and align>=128 -> mismatched copy stride. Clamp to <= 32 (AVX2/YMM max).
+    if (align > 32) align = 32;
     if (align > 0) i->set_align(align);
     i->ops.push_back(reinterpret_cast<Inst*>(dst));
     i->ops.push_back(reinterpret_cast<Inst*>(src));
