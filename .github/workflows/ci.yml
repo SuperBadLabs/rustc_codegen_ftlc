@@ -39,7 +39,7 @@ jobs:
           path: |
             .ftlc-bin
             ftlc
-          key: ftlc-${{ env.FTLC_VERSION }}-x64-linux
+          key: ftlc-${{ env.FTLC_VERSION }}-x64-linux-v2
 
       - name: Download FTLC 0.5.5 (binary + source)
         if: steps.ftlc-cache.outputs.cache-hit != 'true'
@@ -52,7 +52,7 @@ jobs:
 
       - name: Build libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
         run: |
-          FTLC_BIN="$PWD/.ftlc-bin/ftlc" bash capi/build_backend.sh
+          FTLC_BIN="$PWD/.ftlc-bin/ftlc" FTLC_SHARED_BIN="$PWD/.ftlc-bin/ftlc-shared" bash capi/build_backend.sh
 
       - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
         run: |

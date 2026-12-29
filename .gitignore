@@ -1,6 +1,7 @@
 /target/
 /build/
 /ftlc/
+/.ftlc-bin/
 Cargo.lock
 **/*.rs.bk
 *.o

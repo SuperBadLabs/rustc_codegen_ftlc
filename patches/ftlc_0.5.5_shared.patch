@@ -1,0 +1,598 @@
+diff --git a/src/arch/x64/codegen.cpp b/src/arch/x64/codegen.cpp
+index df71018..6a01094 100644
+--- a/src/arch/x64/codegen.cpp
++++ b/src/arch/x64/codegen.cpp
+@@ -8438,6 +8438,7 @@ void Executable::begin(IR::Module& m) {
+     s_->img.optimize = opts_.optimize && !m.optimize_size;
+     s_->img.link.tcb = add_tcb_global(m);
+     s_->img.link.pie = opts_.pie;
++    s_->img.link.shared = opts_.shared;
+     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
+     s_->memo_calls.clear();
+     if (memo_on)
+@@ -9096,7 +9097,7 @@ bool Executable::memo(IR::Function& f, int level) {
+     FuncCodeCache* cc = func_code_cache;
+     if (level <= 0) cc = nullptr;
+     bool disk = fm && !fm->disk.empty(), all = disk || cc;
+-    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols
++    if (!fm || !(fm->image || !fm->record.empty() || all) || opts_.debug || opts_.symbols || opts_.shared
+         || (!f.c_runtime && (!all || has_musttail(f))) || f.profiled || !f.local_consts.empty() || f.naked_asm
+         || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
+         return false;
+@@ -9351,7 +9352,7 @@ void Executable::write(const char* path) {
+     img.a.code.reserve(code);
+     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
+     img.link.relocs.reserve(relocs);
+-    emit_start(img, m, opts_.stack_protector != 0);
++    if (!opts_.shared) emit_start(img, m, opts_.stack_protector != 0);
+     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
+     img.link.symbols = opts_.symbols;
+     if (opts_.debug) {
+@@ -9374,7 +9375,7 @@ void Executable::write(const char* path) {
+ #if defined(FTL_OS_WINDOWS)
+     append_host_thunks(img, m);
+ #endif
+-    if (img.link.pie) emit_relocate(img);
++    if (img.link.pie && !opts_.shared) emit_relocate(img);
+     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
+     write_executable(path, img.link, m);
+ }
+diff --git a/src/backend/backend.h b/src/backend/backend.h
+index 7fd1a38..b9a2699 100644
+--- a/src/backend/backend.h
++++ b/src/backend/backend.h
+@@ -13,6 +13,7 @@ struct CodegenOptions {
+     const char* input = nullptr;
+     bool optimize = false;
+     bool pie = false;
++    bool shared = false;
+     u64 isa = 0;
+     bool debug = false;
+     bool frame_pointer = false;
+@@ -147,6 +148,7 @@ struct LinkImage {
+     bool symbols = false;
+     bool cxx = true;
+     bool pie = false;
++    bool shared = false;
+     const char* input = nullptr;
+     Vec<FuncDebug> funcs;
+ #if defined(FTL_OS_WINDOWS)
+diff --git a/src/driver/main.cpp b/src/driver/main.cpp
+index c6a38e3..238b13a 100644
+--- a/src/driver/main.cpp
++++ b/src/driver/main.cpp
+@@ -223,6 +223,7 @@ struct LinkFlags {
+     bool common = false;
+     bool frame_pointer = false;
+     bool pie = false;
++    bool shared = false;
+ };
+ 
+ struct Options {
+@@ -983,7 +984,7 @@ Options parse_args(int argc, char** argv) {
+                 if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true;
+                 if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
+                 if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable")
+-                    option_error("'%s': FTLC does not support shared libraries (it writes static executables)", a.c_str());
++                    o.link.shared = true, o.link.pie = true, o.reactor = true;
+                 if (e == v && e < a.size() && (flag == "-l" || flag == "-L" || flag == "-z")) v = e + 1, e = min(a.find(',', v), a.size());
+                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
+                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
+@@ -1234,8 +1235,7 @@ Options parse_args(int argc, char** argv) {
+         else if (a == "--param" && i + 1 < argc) ++i;
+         else if (a.starts_with("--param=")) continue;
+         else if (a == "-shared")
+-            option_error("'%s': FTLC does not support shared libraries (it writes static executables)",
+-                         a.c_str());
++            o.link.shared = true, o.link.pie = true, o.reactor = true;
+         else if (a == "-pg" || a == "--coverage")
+             option_error("'%s': FTLC does not support profiling or coverage",
+                        a.c_str());
+@@ -3380,7 +3380,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+             prog.host_names[*it][2] = interner().intern(name) + 1;
+             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
+         }
+-    if (!prog.main && !opt.assembly && !opt.reactor) {
++    if (opt.link.shared) prog.main = nullptr;
++    if (!prog.main && !opt.assembly && !opt.reactor && !opt.link.shared) {
+         link_again(prog, {}, "main");
+         fatal("undefined reference to 'main'");
+     }
+@@ -3467,6 +3468,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+ 
+     mod.avx2 = (opt.isa & Avx2) != 0;
+     mod.reactor = opt.reactor;
++    mod.shared = opt.link.shared;
++    if (mod.shared)
++        for (auto& gl : mod.globals) gl.tls = false;
+     mod.strip = opt.strip;
+     mod.max_memory = opt.max_memory;
+     mod.null_checks = !opt.link.delete_null_checks || (Ftl::sanitize.checks & Ftl::SanNull);
+@@ -3484,13 +3488,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+     co.stack_protector = Ftl::stack_protector;
+     co.frame_pointer = opt.link.frame_pointer;
+     co.pie = opt.link.pie;
++    co.shared = opt.link.shared;
+     Backend::Executable exe(co);
+     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
+     if (inline_notes) IR::collect_inline_notes(true);
+     bool facts = !opt.facts.empty() && !opt.emit_ir;
+     static Backend::FuncMemo memo;
+     if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
+-        && !co.symbols && !debug_env().syms) {
++        && !co.symbols && !co.shared && !debug_env().syms) {
+ #if defined(FTL_ARCH_X64)
+         exe.copies = true;
+ #endif
+diff --git a/src/ir/inline.cpp b/src/ir/inline.cpp
+index 3f12fd7..3727393 100644
+--- a/src/ir/inline.cpp
++++ b/src/ir/inline.cpp
+@@ -2931,6 +2931,8 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const
+         work.push_back(g);
+     };
+     for (const auto& [w, name] : m.host_exports) visit(w);
++    if (m.shared)
++        for (Function* w : m.shared_exports) visit(w);
+   again:
+     while (!work.empty()) {
+         Function* f = take_back(work);
+diff --git a/src/ir/ir.h b/src/ir/ir.h
+index 72c9d0f..b2d8dd4 100644
+--- a/src/ir/ir.h
++++ b/src/ir/ir.h
+@@ -888,6 +888,8 @@ struct Module {
+     bool coroutines = false;
+     bool gnu_vectors = false;
+     bool reactor = false;
++    bool shared = false;
++    Vec<Function*> shared_exports;
+     bool strip = false;
+     u64 max_memory = 0;
+     UnorderedMap<const Function*, Pair<String, String>> host_imports;
+diff --git a/src/ir/lower.cpp b/src/ir/lower.cpp
+index 5219d73..d5567e9 100644
+--- a/src/ir/lower.cpp
++++ b/src/ir/lower.cpp
+@@ -471,6 +471,9 @@ class Lowerer {
+         lower_host_names(prog, mod,
+                          [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
+ #endif
++        for (const Func* f : prog.funcs)
++            if (!f->runtime && (f->extern_c || f->c_linkage) && !f->is_static && f->body && f->lower_node)
++                if (Function* irf = LowerShared::node_of(f).irf) mod.shared_exports.push_back(irf);
+         if (prog.large_strings) [[unlikely]]
+             for (usize k = 0; k < mod.strings.size(); ++k)
+                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
+diff --git a/src/ir/pipeline.cpp b/src/ir/pipeline.cpp
+index 80c53b7..0402fd5 100644
+--- a/src/ir/pipeline.cpp
++++ b/src/ir/pipeline.cpp
+@@ -1116,9 +1116,11 @@ void optimize(Module& m, int level, FunctionSink* sink) {
+         mark_allocators();
+         fold_unwritten_globals(m);
+     }
+-    if (level >= 2) propagate_constant_arguments(m);
+-    pass_in_registers(m);
+-    if constexpr (target_has_two_word_return) return_in_registers(m);
++    if (!m.shared) {
++        if (level >= 2) propagate_constant_arguments(m);
++        pass_in_registers(m);
++        if constexpr (target_has_two_word_return) return_in_registers(m);
++    }
+     else
+         for (Function* f : m.funcs) f->reg_ret = false;
+     if (level >= 2) compute_no_capture(m);
+diff --git a/src/os/linux/elf.cpp b/src/os/linux/elf.cpp
+index 5bc5b1e..9affccc 100644
+--- a/src/os/linux/elf.cpp
++++ b/src/os/linux/elf.cpp
+@@ -224,7 +224,8 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
+ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+     const u64 image_base = img.pie ? 0 : fixed_image_base;
+     const StartFixups need = start_fixups(img, m);
+-    const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
++    const bool has_dynamic = need.relocates() || img.shared;
++    const u16 headers = u16(4 + (img.pie && !img.shared) + has_dynamic + 2 * need.relro);
+     usize text_align = max<usize>(img.code_align, 16);
+     usize text_off = target_os_windows ? page : (64 + headers * 56 + text_align - 1) & ~(text_align - 1);
+     usize text_end = text_off + img.code_size;
+@@ -324,23 +325,71 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+     const bool syms = img.debug || img.symbols || debug_env().syms != nullptr;
+     Relative relative;
+     u64 relr_addr = 0, rela_addr = 0, dynamic_addr = 0;
++    u64 dyn_hash_addr = 0, dyn_sym_addr = 0, dyn_str_addr = 0;
+     usize dynamic_size = 0;
+-    if (need.relocates()) {
+-        Vec<u64> at;
+-        for (usize i = 0; i < m.globals.size(); ++i) {
+-            const auto& g = m.globals[i];
+-            if (g.zero || !glob_live[i]) continue;
+-            for (auto& r : g.relocs) {
+-                at.push_back(glob_addr[i] + r.offset);
+-                if (g.tls) at.push_back(at.back() + tls_init + 64);
+-            }
+-            if (tls_info(g)) at.push_back(glob_addr[i]), at.push_back(glob_addr[i] + 16);
++    Vec<Function*> shared_syms;
++    String shared_dynstr(1, '\0');
++    Vec<u32> shared_name_off, shared_hash;
++    if (img.shared) {
++        UnorderedMap<StringView, bool> seen;
++        for (Function* f : m.shared_exports)
++            if (f && f->text_pos >= 0 && seen.emplace(f->name, true).second) shared_syms.push_back(f);
++        for (Function* f : shared_syms) {
++            shared_name_off.push_back(u32(shared_dynstr.size()));
++            shared_dynstr += f->name;
++            shared_dynstr += '\0';
++        }
++        auto elf_hash = [](StringView name) -> u32 {
++            u32 h = 0;
++            for (u8 c : name) {
++                h = (h << 4) + c;
++                if (u32 g = h & 0xf0000000u) h ^= g >> 24;
++                h &= ~0xf0000000u;
++            }
++            return h;
++        };
++        u32 nbucket = u32(max<usize>(1, shared_syms.size()));
++        u32 nchain = u32(shared_syms.size() + 1);
++        shared_hash.assign(2 + nbucket + nchain, 0);
++        shared_hash[0] = nbucket, shared_hash[1] = nchain;
++        for (u32 idx = 0; idx < shared_syms.size(); ++idx) {
++            u32 sym_idx = idx + 1;
++            u32 b = elf_hash(shared_syms[idx]->name) % nbucket;
++            shared_hash[2 + nbucket + sym_idx] = shared_hash[2 + b];
++            shared_hash[2 + b] = sym_idx;
++        }
++    }
++    if (has_dynamic) {
++        if (need.relocates()) {
++            Vec<u64> at;
++            for (usize i = 0; i < m.globals.size(); ++i) {
++                const auto& g = m.globals[i];
++                if (g.zero || !glob_live[i]) continue;
++                for (auto& r : g.relocs) {
++                    at.push_back(glob_addr[i] + r.offset);
++                    if (g.tls) at.push_back(at.back() + tls_init + 64);
++                }
++                if (tls_info(g)) at.push_back(glob_addr[i]), at.push_back(glob_addr[i] + 16);
++            }
++            relative = encode_relative(std::move(at));
+         }
+-        relative = encode_relative(std::move(at));
+         align_data(8);
+-        relr_addr = data_addr + data.size(), rela_addr = relr_addr + 8 * relative.relr.size();
+-        dynamic_addr = rela_addr + 24 * relative.rela.size() + (syms ? 48 : 40);
+-        dynamic_size = 16 * (relative.rela.empty() ? 11 : 14);
++        relr_addr = data_addr + data.size();
++        rela_addr = relr_addr + 8 * relative.relr.size();
++        if (img.shared) {
++            usize hash_bytes = (shared_hash.size() * 4 + 7) & ~usize(7);
++            usize sym_bytes = (shared_syms.size() + 1) * 24;
++            usize str_bytes = (shared_dynstr.size() + 7) & ~usize(7);
++            dyn_hash_addr = rela_addr + 24 * relative.rela.size();
++            dyn_sym_addr = dyn_hash_addr + hash_bytes;
++            dyn_str_addr = dyn_sym_addr + sym_bytes;
++            dynamic_addr = dyn_str_addr + str_bytes;
++            usize entries = 5 + (!relative.relr.empty() ? 3 : 0) + (!relative.rela.empty() ? 3 : 0) + 3;
++            dynamic_size = 16 * entries;
++        } else {
++            dynamic_addr = rela_addr + 24 * relative.rela.size() + (syms ? 48 : 40);
++            dynamic_size = 16 * (relative.rela.empty() ? 11 : 14);
++        }
+         data.resize(data.size() + (dynamic_addr + dynamic_size - relr_addr), 0);
+     }
+     usize bss = data.size();
+@@ -369,7 +418,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+             std::memcpy(image_at(glob_addr[i]), info, 40);
+             break;
+         }
+-    if (need.relocates()) {
++    if (has_dynamic) {
+         auto put = [&, to = image_at(relr_addr)](auto... v) mutable { ((std::memcpy(to, &v, 8), to += 8), ...); };
+         for (u64 v : relative.relr) put(v);
+         for (u64 at : relative.rela) {
+@@ -377,15 +426,42 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+             std::memcpy(&v, image_at(at), 8);
+             put(at, u64{arch_info.arch == Arch::A64 ? 1027u : 8u}, v);
+         }
+-        u64 no_symbols = rela_addr + 24 * relative.rela.size();
+-        put(u64{1} << 32 | 1, u64{0}, u64{0}, u64{0}, u64{0});
+-        if (syms) put(u64{0});
+         constexpr u64 dt_hash = 4, dt_strtab = 5, dt_symtab = 6, dt_strsz = 10, dt_syment = 11;
+-        put(dt_hash, no_symbols, dt_symtab, no_symbols + 16, dt_syment, u64{24}, dt_strtab, syms ? dynamic_addr - 8 : no_symbols + 16, dt_strsz, u64{1});
+         constexpr u64 dt_rela = 7, dt_flags = 30, dt_relrsz = 35, dt_relr = 36, dt_relrent = 37, dt_flags_1 = 0x6ffffffb;
+-        put(dt_relr, relr_addr, dt_relrsz, u64{8 * relative.relr.size()}, dt_relrent, u64{8});
+-        if (!relative.rela.empty()) put(dt_rela, rela_addr, dt_rela + 1, u64{24 * relative.rela.size()}, dt_rela + 2, u64{24});
+-        put(dt_flags, u64{8}, dt_flags_1, u64{0x08000001}, u64{0}, u64{0});
++        if (img.shared) {
++            std::memcpy(image_at(dyn_hash_addr), shared_hash.data(), shared_hash.size() * 4);
++            u8* sp = image_at(dyn_sym_addr) + 24;
++            for (usize k = 0; k < shared_syms.size(); ++k) {
++                u32 nm = shared_name_off[k];
++                u8 info = 0x12, other = 0;
++                u16 shndx = 1;
++                u64 val = text_off + u64(shared_syms[k]->text_pos);
++                u64 sz = 0;
++                std::memcpy(sp, &nm, 4);
++                sp[4] = info, sp[5] = other;
++                std::memcpy(sp + 6, &shndx, 2);
++                std::memcpy(sp + 8, &val, 8);
++                std::memcpy(sp + 16, &sz, 8);
++                sp += 24;
++            }
++            std::memcpy(image_at(dyn_str_addr), shared_dynstr.data(), shared_dynstr.size());
++            auto dput = [&, to = image_at(dynamic_addr)](auto... v) mutable { ((std::memcpy(to, &v, 8), to += 8), ...); };
++            dput(dt_hash, dyn_hash_addr, dt_symtab, dyn_sym_addr, dt_syment, u64{24},
++                 dt_strtab, dyn_str_addr, dt_strsz, u64{shared_dynstr.size()});
++            if (!relative.relr.empty())
++                dput(dt_relr, relr_addr, dt_relrsz, u64{8 * relative.relr.size()}, dt_relrent, u64{8});
++            if (!relative.rela.empty())
++                dput(dt_rela, rela_addr, dt_rela + 1, u64{24 * relative.rela.size()}, dt_rela + 2, u64{24});
++            dput(dt_flags, u64{8}, dt_flags_1, u64{0x00000001}, u64{0}, u64{0});
++        } else {
++            u64 no_symbols = rela_addr + 24 * relative.rela.size();
++            put(u64{1} << 32 | 1, u64{0}, u64{0}, u64{0}, u64{0});
++            if (syms) put(u64{0});
++            put(dt_hash, no_symbols, dt_symtab, no_symbols + 16, dt_syment, u64{24}, dt_strtab, syms ? dynamic_addr - 8 : no_symbols + 16, dt_strsz, u64{1});
++            put(dt_relr, relr_addr, dt_relrsz, u64{8 * relative.relr.size()}, dt_relrent, u64{8});
++            if (!relative.rela.empty()) put(dt_rela, rela_addr, dt_rela + 1, u64{24 * relative.rela.size()}, dt_rela + 2, u64{24});
++            put(dt_flags, u64{8}, dt_flags_1, u64{0x08000001}, u64{0}, u64{0});
++        }
+     }
+     static_assert(std::endian::native == std::endian::little, "patch32 stores the word's host bytes");
+     auto patch32 = [&](u32 at, u32 v) { std::memcpy(img.code + at, &v, 4); };
+@@ -532,7 +608,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+     auto put = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
+     const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+     std::memcpy(out.data(), ident, 16);
+-    put(16, u16(img.pie ? 3 : 2), u16{arch_info.elf_machine}, u32{1}, u64{image_base + text_off + img.entry}, u64{64});
++    put(16, u16(img.pie ? 3 : 2), u16{arch_info.elf_machine}, u32{1}, u64{img.shared ? 0 : image_base + text_off + img.entry}, u64{64});
+     put(52, u16{64}, u16{56}, headers);
+     constexpr u32 pt_load = 1, pt_dynamic = 2, pt_phdr = 6, pt_gnu_stack = 0x6474e551, pt_gnu_relro = 0x6474e552,
+                   pf_x = 1, pf_w = 2, pf_r = 4;
+@@ -541,7 +617,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+         put(ph, type, flags, off, addr, addr, file_size, mem_size, align);
+         ph += 56;
+     };
+-    if (img.pie) segment(pt_phdr, pf_r, 64, 64, headers * 56, headers * 56, 8);
++    if (img.pie && !img.shared) segment(pt_phdr, pf_r, 64, 64, headers * 56, headers * 56, 8);
+     segment(pt_load, pf_r | pf_x, 0, image_base, text_end, text_end, segment_align);
+     segment(pt_load, pf_r, ro_off, ro_addr, ro.size(), ro.size(), segment_align);
+     if (!relro.empty()) segment(pt_load, pf_r | pf_w, relro_off, relro_addr, relro.size(), relro.size(), segment_align);
+diff --git a/src/rt/runtime/malloc.c b/src/rt/runtime/malloc.c
+index b132943..d028b90 100644
+--- a/src/rt/runtime/malloc.c
++++ b/src/rt/runtime/malloc.c
+@@ -9,6 +9,10 @@ __thread long __ftl_mem_live;
+ #define __FTL_SIZE(w) ((w) & 0xffffffffffffL)
+ #define __FTL_HARD __builtin_ftl_hardened()
+ long __ftl_heap_key;
++int __ftl_shared_alloc_lock;
++static void* __ftl_malloc_nl(unsigned long n);
++static void __ftl_free_nl(void* p);
++static char* __ftl_alloc_nl(long n);
+ __attribute__((noinline, noreturn, cold)) void __ftl_heap_die(const char* m, long n) {
+   __builtin_syscall(__FTL_NR_write, 2, (long)m, n);
+   void abort(void);
+@@ -520,7 +524,7 @@ __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
+   if (c > __FTL_HL_MAX) *(long*)(p - 8) = __FTL_TAG(p);
+   return p;
+ }
+-void* malloc(unsigned long n) {
++static void* __ftl_malloc_nl(unsigned long n) {
+   if (n <= 1024) {
+     long c = (long)((n + 15) >> 4);
+     char* p = __ftl_free_lists[c];
+@@ -532,6 +536,12 @@ void* malloc(unsigned long n) {
+   }
+   return __ftl_malloc_slow(n);
+ }
++void* malloc(unsigned long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  void* r = __ftl_malloc_nl(n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
+ __thread char* __ftl_grown;
+ __attribute__((noinline)) int __ftl_grow_in_place(char* p, long w, unsigned long n) {
+   long cls = w >> 48, have = __FTL_SIZE(w);
+@@ -591,8 +601,7 @@ void __ftl_free_slow(char* c, long w) {
+     }
+     __builtin_syscall(__FTL_NR_munmap, (long)(c - 16), sz + 16);
+   } else if (cls == 254) {
+-    void free(void* p);
+-    free(c - sz);
++    __ftl_free_nl(c - sz);
+   }
+ }
+ __attribute__((noinline)) void __ftl_free_dead(char* c) {
+@@ -625,7 +634,7 @@ __attribute__((noinline)) void __ftl_free_hdr(char* c) {
+   }
+   __ftl_free_slow(c, w);
+ }
+-void free(void* p) {
++static void __ftl_free_nl(void* p) {
+   if (!p) return;
+   char* c = (char*)p;
+   long hc = __ftl_hl_class(c);
+@@ -647,7 +656,13 @@ void free(void* p) {
+   else *(char**)c = h;
+   __ftl_free_lists[hc] = c;
+ }
+-char* __ftl_alloc(long n) {
++void free(void* p) {
++  if (!p) return;
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  __ftl_free_nl(p);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++}
++static char* __ftl_alloc_nl(long n) {
+   if ((unsigned long)n <= 1024) {
+     long c = (n + 15) >> 4;
+     char* p = __ftl_free_lists[c];
+@@ -670,6 +685,12 @@ char* __ftl_alloc(long n) {
+   if (!__ftl_last_block_zeroed) memset(p, 0, (unsigned long)(n < __FTL_BIG_KEEP ? n : __FTL_BIG_KEEP));
+   return p;
+ }
++char* __ftl_alloc(long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  char* r = __ftl_alloc_nl(n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
+ char* __ftl_alloc_raw(long n) {
+   char* p = (char*)malloc((unsigned long)n + !n);
+   if (!p) __ftl_out_of_memory();
+@@ -678,7 +699,7 @@ char* __ftl_alloc_raw(long n) {
+ void* __ftl_operator_new(unsigned long n) { return __ftl_alloc_raw((long)n); }
+ void __ftl_operator_delete(void* p) { free(p); }
+ __thread long __ftl_node_freed[__FTL_HL_MAX + 1];
+-char* __ftl_node_take(long n) {
++static char* __ftl_node_take_nl(long n) {
+   if ((unsigned long)n <= 1024) {
+     long c = n > 0 ? (n + 15) >> 4 : 1;
+     char* p = __ftl_free_lists[c];
+@@ -694,9 +715,15 @@ char* __ftl_node_take(long n) {
+       return p;
+     }
+   }
+-  return __ftl_alloc(n);
++  return __ftl_alloc_nl(n);
+ }
+-__attribute__((noinline)) char* __ftl_node_alloc(long n) {
++char* __ftl_node_take(long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  char* r = __ftl_node_take_nl(n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
++static char* __ftl_node_alloc_nl(long n) {
+   if ((unsigned long)(n - 1) < 1024) {
+     long c = (n + 15) >> 4;
+     char* p = __ftl_run_next[c];
+@@ -706,12 +733,18 @@ __attribute__((noinline)) char* __ftl_node_alloc(long n) {
+       return p;
+     }
+   }
+-  return __ftl_alloc(n);
++  return __ftl_alloc_nl(n);
+ }
+-void __ftl_node_free(char* p, long n) {
++__attribute__((noinline)) char* __ftl_node_alloc(long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  char* r = __ftl_node_alloc_nl(n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
++static void __ftl_node_free_nl(char* p, long n) {
+   if (!p) return;
+   if ((unsigned long)(n - 1) >= 1024) {
+-    free(p);
++    __ftl_free_nl(p);
+     return;
+   }
+   long c = (n + 15) >> 4;
+@@ -727,6 +760,12 @@ void __ftl_node_free(char* p, long n) {
+     __ftl_free_lists[c] = 0;
+   }
+ }
++void __ftl_node_free(char* p, long n) {
++  if (!p) return;
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  __ftl_node_free_nl(p, n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++}
+ unsigned long malloc_usable_size(void* p) {
+   if (!p) return 0;
+   long hc = __ftl_hl_class((char*)p);
+@@ -735,25 +774,37 @@ unsigned long malloc_usable_size(void* p) {
+   if ((w >> 48) == 254) return (unsigned long)(__FTL_SIZE(*(long*)((char*)p - sz - 16)) - sz);
+   return (unsigned long)sz;
+ }
+-void* calloc(unsigned long n, unsigned long m) {
++static void* __ftl_calloc_nl(unsigned long n, unsigned long m) {
+   unsigned long t = n * m;
+   if ((m && t / m != n) || t > 0x7fffffffffffUL) { errno = 12; return 0; }
+-  if (t <= 1024 && __ftl_free_lists[(t + 15) >> 4]) return __ftl_alloc((long)t);
++  if (t <= 1024 && __ftl_free_lists[(t + 15) >> 4]) return __ftl_alloc_nl((long)t);
+   char* p = (char*)__ftl_malloc_slow(t);
+   if (!p) { errno = 12; return 0; }
+   if (!__ftl_last_block_zeroed) memset(p, 0, t < __FTL_BIG_KEEP ? t : __FTL_BIG_KEEP);
+   return p;
+ }
++void* calloc(unsigned long n, unsigned long m) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  void* r = __ftl_calloc_nl(n, m);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
+ _Alignas(16) char __ftl_exc_spare[4][512];
+ int __ftl_exc_turn;
+-char* __ftl_alloc_exc(long n) {
+-  if ((unsigned long)n <= 1024 && __ftl_free_lists[(n + 15) >> 4]) return __ftl_alloc(n);
++static char* __ftl_alloc_exc_nl(long n) {
++  if ((unsigned long)n <= 1024 && __ftl_free_lists[(n + 15) >> 4]) return __ftl_alloc_nl(n);
+   char* p = (char*)__ftl_malloc_slow((unsigned long)n);
+   if (p) return __ftl_last_block_zeroed ? p : (char*)memset(p, 0, (unsigned long)n);
+   if (n > 496) __ftl_out_of_memory();
+   p = __ftl_exc_spare[__FTL_XADD4(&__ftl_exc_turn, 1) & 3] + 16;
+   return (char*)memset(p, 0, 496);
+ }
++char* __ftl_alloc_exc(long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  char* r = __ftl_alloc_exc_nl(n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
+ char* __ftl_um_alloc(long n) {
+   char* u = n < 0 ? 0 : (char*)malloc((unsigned long)(n ? n : 1));
+   if (!u) __ftl_out_of_memory();
+@@ -774,10 +825,10 @@ char* __ftl_um_alloc_exc(long n) {
+   return (char*)memset(u, 0, 496);
+ }
+ void* memcpy(void* d, const void* s, unsigned long n);
+-void* realloc(void* p, unsigned long n) {
+-  if (!p) return malloc(n);
++static void* __ftl_realloc_nl(void* p, unsigned long n) {
++  if (!p) return __ftl_malloc_nl(n);
+   if (!n) {
+-    free(p);
++    __ftl_free_nl(p);
+     return 0;
+   }
+   if (n > 0x7fffffffffffUL) { errno = 12; return 0; }
+@@ -786,10 +837,10 @@ void* realloc(void* p, unsigned long n) {
+   if (hc) {
+     long old = hc << 4;
+     if ((long)n <= old && (old <= 128 || (long)n > old / 2)) return p;
+-    void* q = malloc(n);
++    void* q = __ftl_malloc_nl(n);
+     if (!q) return (long)n <= old ? p : 0;
+     memcpy(q, p, (unsigned long)(old < (long)n ? old : (long)n));
+-    free(p);
++    __ftl_free_nl(p);
+     return q;
+   }
+   if (*(long*)(c - 8) != (__FTL_TAG(c))) return 0;
+@@ -819,12 +870,18 @@ void* realloc(void* p, unsigned long n) {
+     return h + 16;
+   }
+ copy:;
+-  void* q = malloc(n);
++  void* q = __ftl_malloc_nl(n);
+   if (!q) return (long)n <= old ? p : 0;
+   memcpy(q, p, (unsigned long)(old < (long)n ? old : (long)n));
+-  free(p);
++  __ftl_free_nl(p);
+   return q;
+ }
++void* realloc(void* p, unsigned long n) {
++  __ftl_spin_lock(&__ftl_shared_alloc_lock);
++  void* r = __ftl_realloc_nl(p, n);
++  __ftl_spin_unlock(&__ftl_shared_alloc_lock);
++  return r;
++}
+ __attribute__((noinline)) static void* __ftl_bt_page(unsigned long sv) {
+   unsigned long* g = (unsigned long*)__ftl_node_take(512);
+   for (int i = 0; i < 31; i++) g[i] = sv;

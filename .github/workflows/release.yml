@@ -35,7 +35,7 @@ jobs:
 
       - name: Build libftlc_backend.so & workspace
         run: |
-          FTLC_BIN="$PWD/.ftlc-bin/ftlc" bash capi/build_backend.sh
+          FTLC_BIN="$PWD/.ftlc-bin/ftlc" FTLC_SHARED_BIN="$PWD/.ftlc-bin/ftlc-shared" bash capi/build_backend.sh
           RUSTC_WRAPPER="" cargo +nightly build --release --workspace
 
       - name: Verify release artifacts (0 DIFF)
