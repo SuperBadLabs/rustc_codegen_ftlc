@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 480" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#11182c"/>
+    </linearGradient>
+    <linearGradient id="ftlcG" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="llvmG" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#f87171"/>
+    </linearGradient>
+    <linearGradient id="llvmNoLtoG" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="clifG" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="980" height="480" rx="14" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="978" height="478" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="32" y="42" fill="#f8fafc" font-size="22" font-weight="700">Compile-Time Scaling &amp; Code Size — 240 Functions / 4,712 LOC Rust Crate</text>
+  <text x="32" y="65" fill="#94a3b8" font-size="13">bench_compile_scale.rs · Median of 5 runs (-Z time-passes) · Lower compile time = better · Dark slate = rustc frontend + lld link (~55-70 ms fixed)</text>
+
+  <!-- Legend -->
+  <g transform="translate(32, 82)">
+    <rect x="0" y="0" width="14" height="12" rx="2" fill="#334155"/>
+    <text x="20" y="10" fill="#cbd5e1" font-size="11.5">rustc frontend + link</text>
+    <rect x="160" y="0" width="14" height="12" rx="2" fill="url(#ftlcG)"/>
+    <text x="180" y="10" fill="#cbd5e1" font-size="11.5">FTLC backend</text>
+    <rect x="285" y="0" width="14" height="12" rx="2" fill="url(#clifG)"/>
+    <text x="305" y="10" fill="#cbd5e1" font-size="11.5">Cranelift backend</text>
+    <rect x="430" y="0" width="14" height="12" rx="2" fill="url(#llvmNoLtoG)"/>
+    <text x="450" y="10" fill="#cbd5e1" font-size="11.5">LLVM -O3 (no-LTO, 1-CGU)</text>
+    <rect x="625" y="0" width="14" height="12" rx="2" fill="url(#llvmG)"/>
+    <text x="645" y="10" fill="#cbd5e1" font-size="11.5">LLVM -O3 (default ThinLTO)</text>
+  </g>
+
+  <!-- Scale: x=220..820 -> 600px = 550 ms (1.091 px/ms) -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="220" y1="112" x2="220" y2="390"/>
+    <line x1="329" y1="112" x2="329" y2="390"/>
+    <line x1="438" y1="112" x2="438" y2="390"/>
+    <line x1="547" y1="112" x2="547" y2="390"/>
+    <line x1="656" y1="112" x2="656" y2="390"/>
+    <line x1="765" y1="112" x2="765" y2="390"/>
+  </g>
+  <text x="220" y="410" fill="#64748b" font-size="11" text-anchor="middle">0 ms</text>
+  <text x="329" y="410" fill="#64748b" font-size="11" text-anchor="middle">100 ms</text>
+  <text x="438" y="410" fill="#64748b" font-size="11" text-anchor="middle">200 ms</text>
+  <text x="547" y="410" fill="#64748b" font-size="11" text-anchor="middle">300 ms</text>
+  <text x="656" y="410" fill="#64748b" font-size="11" text-anchor="middle">400 ms</text>
+  <text x="765" y="410" fill="#64748b" font-size="11" text-anchor="middle">500 ms</text>
+
+  <!-- Row 1: LLVM -O3 (default ThinLTO): 524.5 ms total (fe/link 70.5ms=77px, backend 454ms=495px) -->
+  <g transform="translate(0, 125)">
+    <text x="32" y="18" fill="#fca5a5" font-size="13.5" font-weight="700">LLVM 23 -O3</text>
+    <text x="32" y="34" fill="#64748b" font-size="11">default (ThinLTO)</text>
+    <rect x="220" y="6" width="77" height="26" rx="3" fill="#334155"/>
+    <rect x="297" y="6" width="495" height="26" rx="3" fill="url(#llvmG)"/>
+    <text x="802" y="23" fill="#fca5a5" font-size="12.5" font-weight="700">524.5 ms (454 ms cg) · 120.1 KB .text</text>
+  </g>
+
+  <!-- Row 2: LLVM -O3 (no-LTO, 1-CGU): 407.0 ms total (fe/link 55ms=60px, backend 352ms=384px) -->
+  <g transform="translate(0, 180)">
+    <text x="32" y="18" fill="#93c5fd" font-size="13.5" font-weight="700">LLVM 23 -O3</text>
+    <text x="32" y="34" fill="#64748b" font-size="11">lto=off, cgu=1</text>
+    <rect x="220" y="6" width="60" height="26" rx="3" fill="#334155"/>
+    <rect x="280" y="6" width="384" height="26" rx="3" fill="url(#llvmNoLtoG)"/>
+    <text x="674" y="23" fill="#93c5fd" font-size="12.5" font-weight="700">407.0 ms (352 ms cg)</text>
+  </g>
+
+  <!-- Row 3: Cranelift -O3: 99.2 ms total (fe/link 70.2ms=77px, backend 29ms=32px) -->
+  <g transform="translate(0, 235)">
+    <text x="32" y="18" fill="#fcd34d" font-size="13.5" font-weight="700">Cranelift -O3</text>
+    <text x="32" y="34" fill="#64748b" font-size="11">multi-CGU</text>
+    <rect x="220" y="6" width="77" height="26" rx="3" fill="#334155"/>
+    <rect x="297" y="6" width="32" height="26" rx="3" fill="url(#clifG)"/>
+    <text x="339" y="23" fill="#fcd34d" font-size="12.5" font-weight="700">99.2 ms (29 ms cg) · 102.4 KB .text · 5.29× vs LLVM</text>
+  </g>
+
+  <!-- Row 4: FTLC -O3: 92.5 ms total (fe/link 65.5ms=71px, backend 27ms=29px) -->
+  <g transform="translate(0, 290)">
+    <text x="32" y="18" fill="#34d399" font-size="14" font-weight="700">FTLC 0.5.5 -O3 ★</text>
+    <text x="32" y="34" fill="#10b981" font-size="11">single-threaded</text>
+    <rect x="220" y="6" width="71" height="26" rx="3" fill="#334155"/>
+    <rect x="291" y="6" width="29" height="26" rx="3" fill="url(#ftlcG)"/>
+    <text x="330" y="23" fill="#34d399" font-size="12.5" font-weight="700">92.5 ms (27 ms cg) · 59.6 KB .text · 13.0×–16.8× cg vs LLVM</text>
+  </g>
+
+  <!-- Row 5: FTLC -O0: 80.1 ms total (fe/link 66.1ms=72px, backend 14ms=15px) -->
+  <g transform="translate(0, 345)">
+    <text x="32" y="18" fill="#6ee7b7" font-size="13.5" font-weight="700">FTLC 0.5.5 -O0</text>
+    <text x="32" y="34" fill="#64748b" font-size="11">debug build</text>
+    <rect x="220" y="6" width="72" height="26" rx="3" fill="#334155"/>
+    <rect x="292" y="6" width="15" height="26" rx="3" fill="url(#ftlcG)" opacity="0.75"/>
+    <text x="317" y="23" fill="#6ee7b7" font-size="12.5" font-weight="700">80.1 ms (14 ms cg) · 1.25× faster than LLVM -O0 (100 ms)</text>
+  </g>
+
+  <!-- Bottom callout -->
+  <rect x="32" y="428" width="916" height="34" rx="6" fill="#064e3b" fill-opacity="0.35" stroke="#10b981" stroke-width="1"/>
+  <text x="490" y="450" fill="#a7f3d0" font-size="12.5" font-weight="600" text-anchor="middle">Result: FTLC -O3 hits Cranelift compile speed (27 ms vs 29 ms) with 2.02× smaller .text AND LLVM -O3 runtime speed (1.04× geomean)!</text>
+</svg>

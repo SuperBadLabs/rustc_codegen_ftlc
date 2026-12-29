@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "flagship_simd_codecs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blake3 = "1"
+lz4_flex = "0.11"
+pulldown-cmark = "0.13"
+simd-json = "0.15"

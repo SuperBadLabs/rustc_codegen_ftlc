@@ -1,0 +1,288 @@
+use ftlc_sys::Ty as FtlcTy;
+use rustc_abi::{BackendRepr, Primitive, Reg, RegKind, Scalar, Signedness, Size, TargetDataLayout};
+use rustc_middle::ty::layout::TyAndLayout;
+use rustc_target::callconv::{CastTarget, FnAbi, PassMode};
+
+pub fn scalar_is_i128(s: Scalar) -> bool {
+    matches!(s.primitive(), Primitive::Int(int, _) if int.size().bytes() == 16)
+}
+
+pub fn layout_is_i128<'tcx>(layout: TyAndLayout<'tcx>) -> bool {
+    matches!(layout.backend_repr, BackendRepr::Scalar(s) if scalar_is_i128(s))
+}
+
+#[allow(dead_code)]
+pub fn layout_is_simd<'tcx>(layout: TyAndLayout<'tcx>) -> bool {
+    matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
+}
+
+pub fn simd_ftlc_ty(size: Size) -> Option<FtlcTy> {
+    match size.bytes() {
+        1 => Some(FtlcTy::I8),
+        2 => Some(FtlcTy::I16),
+        4 => Some(FtlcTy::I32),
+        8 => Some(FtlcTy::I64),
+        16 => Some(FtlcTy::V128),
+        32 => Some(FtlcTy::V256),
+        _ => None,
+    }
+}
+
+pub fn scalar_to_ftlc_ty(s: Scalar) -> FtlcTy {
+    match s.primitive() {
+        Primitive::Bool => FtlcTy::I8,
+        Primitive::Int(int, _) => match int.size().bytes() {
+            1 => FtlcTy::I8,
+            2 => FtlcTy::I16,
+            4 => FtlcTy::I32,
+            8 => FtlcTy::I64,
+            16 => FtlcTy::I64, // 128-bit scalars are split into Pair(I64, I64) at call/value boundaries
+            other => panic!("unsupported scalar int size {other} bytes in FTLC backend"),
+        },
+        Primitive::Float(f) => match f {
+            rustc_abi::Float::F32 => FtlcTy::F32,
+            rustc_abi::Float::F64 => FtlcTy::F64,
+            other => panic!("unsupported float type {other:?} in FTLC backend"),
+        },
+        Primitive::Pointer(_) => FtlcTy::I64,
+    }
+}
+
+pub fn scalar_is_signed(s: Scalar) -> bool {
+    matches!(s.primitive(), Primitive::Int(_, Signedness::Signed))
+}
+
+pub fn is_float_ty(t: FtlcTy) -> bool {
+    matches!(t, FtlcTy::F32 | FtlcTy::F64)
+}
+
+pub fn layout_scalar_ty<'tcx>(layout: TyAndLayout<'tcx>) -> Option<FtlcTy> {
+    match layout.backend_repr {
+        BackendRepr::Scalar(s) if !scalar_is_i128(s) => Some(scalar_to_ftlc_ty(s)),
+        BackendRepr::SimdVector { .. } => simd_ftlc_ty(layout.size),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RetAbi {
+    Void,
+    Direct(FtlcTy),
+    Pair(FtlcTy, FtlcTy),
+    Indirect,
+}
+
+#[derive(Clone, Debug)]
+pub enum ArgAbiKind {
+    Ignore,
+    Direct(FtlcTy),
+    Pair(FtlcTy, FtlcTy),
+    Indirect { size: u64, align: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct LoweredFnAbi {
+    pub ret: RetAbi,
+    pub ret_ftlc_ty: FtlcTy,
+    pub has_sret: bool,
+    pub args: Vec<ArgAbiKind>,
+    pub ftlc_params: Vec<FtlcTy>,
+}
+
+fn reg_to_ftlc_ty(r: Reg) -> FtlcTy {
+    match r.kind {
+        RegKind::Float => match r.size.bytes() {
+            4 => FtlcTy::F32,
+            8 => FtlcTy::F64,
+            16 => FtlcTy::V128,
+            _ => FtlcTy::F64,
+        },
+        RegKind::Vector { .. } => match r.size.bytes() {
+            16 => FtlcTy::V128,
+            32 => FtlcTy::V256,
+            8 => FtlcTy::F64,
+            _ => int_ty_for_size(r.size),
+        },
+        _ => int_ty_for_size(r.size),
+    }
+}
+
+fn cast_target_regs(dl: &TargetDataLayout, cast: &CastTarget) -> Vec<FtlcTy> {
+    let mut regs = Vec::new();
+    for &r in &cast.prefix {
+        if r.size.bytes() > 0 {
+            regs.push(reg_to_ftlc_ty(r));
+        }
+    }
+    let unit_sz = cast.rest.unit.size.bytes();
+    let total_rest = cast.rest.total.bytes();
+    if unit_sz > 0 && total_rest > 0 {
+        // On x86-64 SysV, `Uniform { unit: f32, total: 8|16 }` packs two f32s per 8-byte XMM eightbyte.
+        let step_sz = if cast.rest.unit.kind == RegKind::Float && unit_sz == 4 && total_rest >= 8 {
+            8
+        } else {
+            unit_sz
+        };
+        let mut rem = total_rest;
+        while rem > 0 {
+            let chunk = rem.min(step_sz);
+            let r = Reg { kind: cast.rest.unit.kind, size: Size::from_bytes(chunk) };
+            regs.push(reg_to_ftlc_ty(r));
+            rem -= chunk;
+        }
+    }
+    if regs.is_empty() {
+        let sz = cast.size(dl).bytes();
+        if sz > 0 && sz <= 8 {
+            regs.push(int_ty_for_size(Size::from_bytes(sz)));
+        } else if sz > 8 && sz <= 16 {
+            regs.push(FtlcTy::I64);
+            regs.push(int_ty_for_size(Size::from_bytes(sz - 8)));
+        }
+    }
+    regs
+}
+
+pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> LoweredFnAbi {
+    let mut ftlc_params = Vec::new();
+    let (ret, ret_ftlc_ty, has_sret) = match &fn_abi.ret.mode {
+        PassMode::Ignore => (RetAbi::Void, FtlcTy::None, false),
+        PassMode::Direct(_) => match fn_abi.ret.layout.backend_repr {
+            BackendRepr::Scalar(s) if scalar_is_i128(s) => {
+                (RetAbi::Pair(FtlcTy::I64, FtlcTy::I64), FtlcTy::I64, false)
+            }
+            BackendRepr::Scalar(s) => {
+                let t = scalar_to_ftlc_ty(s);
+                (RetAbi::Direct(t), t, false)
+            }
+            BackendRepr::SimdVector { .. } => {
+                if let Some(t) = simd_ftlc_ty(fn_abi.ret.layout.size) {
+                    (RetAbi::Direct(t), t, false)
+                } else {
+                    ftlc_params.push(FtlcTy::I64);
+                    (RetAbi::Indirect, FtlcTy::None, true)
+                }
+            }
+            _ => {
+                let t = int_ty_for_size(fn_abi.ret.layout.size);
+                (RetAbi::Direct(t), t, false)
+            }
+        },
+        PassMode::Pair(_, _) => match fn_abi.ret.layout.backend_repr {
+            BackendRepr::ScalarPair { a, b, .. } => {
+                let ta = scalar_to_ftlc_ty(a);
+                let tb = scalar_to_ftlc_ty(b);
+                (RetAbi::Pair(ta, tb), ta, false)
+            }
+            _ => (RetAbi::Pair(FtlcTy::I64, FtlcTy::I64), FtlcTy::I64, false),
+        },
+        PassMode::Cast { cast, .. } => {
+            let regs = cast_target_regs(dl, cast);
+            match regs.as_slice() {
+                [] => (RetAbi::Void, FtlcTy::None, false),
+                [t] => (RetAbi::Direct(*t), *t, false),
+                [ta, tb] => (RetAbi::Pair(*ta, *tb), *ta, false),
+                _ => {
+                    ftlc_params.push(FtlcTy::I64);
+                    (RetAbi::Indirect, FtlcTy::None, true)
+                }
+            }
+        }
+        PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
+            ftlc_params.push(FtlcTy::I64);
+            (RetAbi::Indirect, FtlcTy::None, true)
+        }
+    };
+
+    let mut args = Vec::with_capacity(fn_abi.args.len());
+    for arg in &fn_abi.args {
+        match &arg.mode {
+            PassMode::Ignore => args.push(ArgAbiKind::Ignore),
+            PassMode::Direct(_) => match arg.layout.backend_repr {
+                BackendRepr::Scalar(s) if scalar_is_i128(s) => {
+                    ftlc_params.push(FtlcTy::I64);
+                    ftlc_params.push(FtlcTy::I64);
+                    args.push(ArgAbiKind::Pair(FtlcTy::I64, FtlcTy::I64));
+                }
+                BackendRepr::Scalar(s) => {
+                    let t = scalar_to_ftlc_ty(s);
+                    ftlc_params.push(t);
+                    args.push(ArgAbiKind::Direct(t));
+                }
+                BackendRepr::SimdVector { .. } => {
+                    if let Some(t) = simd_ftlc_ty(arg.layout.size) {
+                        ftlc_params.push(t);
+                        args.push(ArgAbiKind::Direct(t));
+                    } else {
+                        ftlc_params.push(FtlcTy::I64);
+                        args.push(ArgAbiKind::Indirect {
+                            size: arg.layout.size.bytes(),
+                            align: arg.layout.align.bytes().max(1) as u32,
+                        });
+                    }
+                }
+                _ => {
+                    let t = int_ty_for_size(arg.layout.size);
+                    ftlc_params.push(t);
+                    args.push(ArgAbiKind::Direct(t));
+                }
+            },
+            PassMode::Pair(_, _) => {
+                let (ta, tb) = match arg.layout.backend_repr {
+                    BackendRepr::ScalarPair { a, b, .. } => (scalar_to_ftlc_ty(a), scalar_to_ftlc_ty(b)),
+                    _ => (FtlcTy::I64, FtlcTy::I64),
+                };
+                ftlc_params.push(ta);
+                ftlc_params.push(tb);
+                args.push(ArgAbiKind::Pair(ta, tb));
+            }
+            PassMode::Cast { cast, .. } => {
+                let regs = cast_target_regs(dl, cast);
+                match regs.as_slice() {
+                    [] => args.push(ArgAbiKind::Ignore),
+                    [t] => {
+                        ftlc_params.push(*t);
+                        args.push(ArgAbiKind::Direct(*t));
+                    }
+                    [ta, tb] => {
+                        ftlc_params.push(*ta);
+                        ftlc_params.push(*tb);
+                        args.push(ArgAbiKind::Pair(*ta, *tb));
+                    }
+                    _ => {
+                        ftlc_params.push(FtlcTy::I64);
+                        args.push(ArgAbiKind::Indirect {
+                            size: arg.layout.size.bytes(),
+                            align: arg.layout.align.bytes().max(1) as u32,
+                        });
+                    }
+                }
+            }
+            PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
+                ftlc_params.push(FtlcTy::I64);
+                args.push(ArgAbiKind::Indirect {
+                    size: arg.layout.size.bytes(),
+                    align: arg.layout.align.bytes() as u32,
+                });
+            }
+        }
+    }
+
+    LoweredFnAbi {
+        ret,
+        ret_ftlc_ty,
+        has_sret,
+        args,
+        ftlc_params,
+    }
+}
+
+pub fn int_ty_for_size(size: Size) -> FtlcTy {
+    match size.bytes() {
+        0 => FtlcTy::None,
+        1 => FtlcTy::I8,
+        2 => FtlcTy::I16,
+        3..=4 => FtlcTy::I32,
+        _ => FtlcTy::I64,
+    }
+}

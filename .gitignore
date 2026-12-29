@@ -1,0 +1,11 @@
+/target/
+/build/
+/ftlc/
+Cargo.lock
+**/*.rs.bk
+*.o
+*.so
+*.dylib
+*.a
+rustc-ice-*.txt
+.DS_Store

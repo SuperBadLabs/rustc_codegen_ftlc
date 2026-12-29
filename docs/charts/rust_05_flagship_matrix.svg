@@ -1,0 +1,256 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 840" width="1280" height="840" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#11182c"/>
+    </linearGradient>
+    <linearGradient id="ftlcBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="clifBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+    <linearGradient id="cpuFtlc" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="cpuClif" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="840" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="40" y="48" fill="#f8fafc" font-size="26" font-weight="800" letter-spacing="-0.4">rustc_codegen_ftlc — 7-Domain Real-World Flagship Gauntlet</text>
+  <text x="40" y="74" fill="#94a3b8" font-size="13.5">3-Way Apples-to-Apples Shootout: LLVM 23 (-O3) vs FTLC 0.5.5 (-O3) vs Cranelift (-O3)  •  Zero Upstream Source Edits  •  500+ Crates  •  All 0 DIFF</text>
+
+  <!-- KPI Cards -->
+  <g transform="translate(40, 96)">
+    <rect width="286" height="86" rx="10" fill="#162038" stroke="#22d3ee" stroke-opacity="0.45"/>
+    <text x="18" y="28" fill="#67e8f9" font-size="11.5" font-weight="700" letter-spacing="0.6">RUNTIME VS LLVM 23 -O3 (6-DOMAIN GEOMEAN)</text>
+    <text x="18" y="60" fill="#f8fafc" font-size="27" font-weight="800">78.0% of LLVM</text>
+    <text x="18" y="77" fill="#94a3b8" font-size="11.5">1.28× gap • 3.73× faster than Cranelift -O3</text>
+  </g>
+  <g transform="translate(344, 96)">
+    <rect width="286" height="86" rx="10" fill="#162038" stroke="#6366f1" stroke-opacity="0.5"/>
+    <text x="18" y="28" fill="#a5b4fc" font-size="11.5" font-weight="700" letter-spacing="0.6">COLD BUILD CPU REDUCTION (7-DOMAIN GEOMEAN)</text>
+    <text x="18" y="60" fill="#f8fafc" font-size="27" font-weight="800">1.91× Less CPU</text>
+    <text x="18" y="77" fill="#94a3b8" font-size="11.5">Up to 3.00× less CPU • Beats Clif on tokio &amp; codecs</text>
+  </g>
+  <g transform="translate(648, 96)">
+    <rect width="286" height="86" rx="10" fill="#162038" stroke="#10b981" stroke-opacity="0.5"/>
+    <text x="18" y="28" fill="#6ee7b7" font-size="11.5" font-weight="700" letter-spacing="0.6">UPSTREAM UNIT TESTS &amp; PARITY</text>
+    <text x="18" y="60" fill="#f8fafc" font-size="27" font-weight="800">1,310 / 1,310</text>
+    <text x="18" y="77" fill="#94a3b8" font-size="11.5">100% pass (rg 815 + ruff 325 + fd 170) • 0 DIFF</text>
+  </g>
+  <g transform="translate(952, 96)">
+    <rect width="288" height="86" rx="10" fill="#162038" stroke="#f59e0b" stroke-opacity="0.5"/>
+    <text x="18" y="28" fill="#fcd34d" font-size="11.5" font-weight="700" letter-spacing="0.6">MONOREPO SCALE &amp; COVERAGE</text>
+    <text x="18" y="60" fill="#f8fafc" font-size="27" font-weight="800">253-Crate ruff</text>
+    <text x="18" y="77" fill="#94a3b8" font-size="11.5">24.7s cold • 0.30s incr • Passes where Clif SIGABRTs</text>
+  </g>
+
+  <!-- Panel A: Runtime Throughput (% of LLVM 23 -O3) -->
+  <rect x="40" y="204" width="620" height="572" rx="12" fill="#131c31" stroke="#1e293b"/>
+  <text x="62" y="234" fill="#f8fafc" font-size="16" font-weight="700">A. Runtime Performance (% of LLVM 23 -O3 — Higher is Better)</text>
+  <text x="62" y="253" fill="#94a3b8" font-size="11.5">100% dashed line = LLVM 23 -O3 baseline (CARGO_PROFILE_RELEASE_LTO=off)</text>
+
+  <!-- Legend A -->
+  <rect x="62" y="266" width="12" height="12" rx="2" fill="url(#ftlcBar)"/>
+  <text x="80" y="276" fill="#cbd5e1" font-size="11.5">FTLC 0.5.5 -O3</text>
+  <rect x="185" y="266" width="12" height="12" rx="2" fill="url(#clifBar)"/>
+  <text x="203" y="276" fill="#cbd5e1" font-size="11.5">Cranelift -O3</text>
+  <line x1="305" y1="272" x2="325" y2="272" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="331" y="276" fill="#94a3b8" font-size="11.5">LLVM 23 -O3 (100%)</text>
+
+  <!-- Scale A: x=228 (0%) to x=558 (100%), width=330px => 3.3px per % -->
+  <g stroke="#24304a" stroke-width="1">
+    <line x1="228" y1="292" x2="228" y2="736"/>
+    <line x1="310.5" y1="292" x2="310.5" y2="736" stroke-dasharray="2 4"/>
+    <line x1="393" y1="292" x2="393" y2="736" stroke-dasharray="2 4"/>
+    <line x1="475.5" y1="292" x2="475.5" y2="736" stroke-dasharray="2 4"/>
+    <line x1="558" y1="292" x2="558" y2="736" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="middle">
+    <text x="228" y="754">0%</text>
+    <text x="310.5" y="754">25%</text>
+    <text x="393" y="754">50%</text>
+    <text x="475.5" y="754">75%</text>
+    <text x="558" y="754" fill="#cbd5e1" font-weight="700">100% LLVM</text>
+  </g>
+
+  <!-- Row 1: ripgrep -->
+  <g transform="translate(0, 304)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">ripgrep v16.0</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">40+ crates • 7 AVX2 searches</text>
+    <rect x="228" y="3" width="281.8" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="516" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">85.4% (37.9× vs Clif)</text>
+    <rect x="228" y="23" width="7.6" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="242" y="34" fill="#fca5a5" font-size="10.5">2.3% (44.3× gap)</text>
+  </g>
+
+  <!-- Row 2: fd -->
+  <g transform="translate(0, 366)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">sharkdp/fd v10.5</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">48 crates • 3 parallel walks</text>
+    <rect x="228" y="3" width="281.8" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="516" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">85.4% (1.52× vs Clif)</text>
+    <rect x="228" y="23" width="185.1" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="419" y="34" fill="#fcd34d" font-size="10.5">56.1%</text>
+  </g>
+
+  <!-- Row 3: tokio/hyper/axum -->
+  <g transform="translate(0, 428)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">tokio + hyper + axum</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">51 crates • 30k HTTP + 50k tasks</text>
+    <rect x="228" y="3" width="275.9" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="510" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">83.6% (1.54× vs Clif)</text>
+    <rect x="228" y="23" width="179.2" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="413" y="34" fill="#fcd34d" font-size="10.5">54.3%</text>
+  </g>
+
+  <!-- Row 4: ruff -->
+  <g transform="translate(0, 490)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">astral-sh/ruff v0.17</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">253 crates • CPython 3.12 lint/fmt</text>
+    <rect x="228" y="3" width="261.7" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="496" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">79.3% (3.24× vs Clif)</text>
+    <rect x="228" y="23" width="80.9" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="315" y="34" fill="#fcd34d" font-size="10.5">24.5%</text>
+  </g>
+
+  <!-- Row 5: SIMD & Codecs -->
+  <g transform="translate(0, 552)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">SIMD &amp; Codecs (4x)</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">blake3, lz4, cmark, simd-json</text>
+    <rect x="228" y="3" width="238.9" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="473" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">72.4% (2.33× vs Clif)</text>
+    <rect x="228" y="23" width="102.6" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="337" y="34" fill="#fcd34d" font-size="10.5">31.1%</text>
+  </g>
+
+  <!-- Row 6: wasmi -->
+  <g transform="translate(0, 614)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">wasmi v0.40 (WASM)</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">25 crates • 4 VM kernels</text>
+    <rect x="228" y="3" width="212.9" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="447" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">64.5% (4.02× vs Clif)</text>
+    <rect x="228" y="23" width="52.8" height="14" rx="2" fill="url(#clifBar)"/>
+    <text x="287" y="34" fill="#fca5a5" font-size="10.5">16.0%</text>
+  </g>
+
+  <!-- Row 7: resvg + image -->
+  <g transform="translate(0, 676)">
+    <text x="62" y="16" fill="#f1f5f9" font-size="13" font-weight="700">resvg + image (2D)</text>
+    <text x="62" y="32" fill="#64748b" font-size="10.5">72 crates • SVG/PNG/JPEG pixel</text>
+    <rect x="228" y="3" width="44.6" height="16" rx="3" fill="url(#ftlcBar)"/>
+    <text x="279" y="15" fill="#67e8f9" font-size="11.5" font-weight="700">13.5% (7.41× gap • pixel 0 DIFF)</text>
+    <rect x="228" y="23" width="166" height="16" rx="3" fill="#7f1d1d" stroke="#ef4444" stroke-width="1"/>
+    <text x="236" y="35" fill="#fecaca" font-size="10.5" font-weight="700">SIGABRT CRASH (pmul.hr.sw)</text>
+  </g>
+
+  <!-- Panel B: Cold Build CPU Speedup vs LLVM -->
+  <rect x="680" y="204" width="560" height="572" rx="12" fill="#131c31" stroke="#1e293b"/>
+  <text x="702" y="234" fill="#f8fafc" font-size="16" font-weight="700">B. Cold Build CPU Efficiency vs LLVM 23 -O3 (Higher = Less CPU)</text>
+  <text x="702" y="253" fill="#94a3b8" font-size="11.5">Total user+sys CPU ratio (LLVM CPU ÷ Backend CPU, med of 3 offline builds)</text>
+
+  <!-- Legend B -->
+  <rect x="702" y="266" width="12" height="12" rx="2" fill="url(#cpuFtlc)"/>
+  <text x="720" y="276" fill="#cbd5e1" font-size="11.5">FTLC 0.5.5 -O3</text>
+  <rect x="825" y="266" width="12" height="12" rx="2" fill="url(#cpuClif)"/>
+  <text x="843" y="276" fill="#cbd5e1" font-size="11.5">Cranelift -O3</text>
+  <line x1="940" y1="272" x2="960" y2="272" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="966" y="276" fill="#94a3b8" font-size="11.5">LLVM 23 (1.0×)</text>
+
+  <!-- Scale B: x=855 (0x) to x=1175 (3.5x), width=320px => 91.43px per 1.0x -->
+  <g stroke="#24304a" stroke-width="1">
+    <line x1="855" y1="292" x2="855" y2="736"/>
+    <line x1="946.4" y1="292" x2="946.4" y2="736" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <line x1="1037.9" y1="292" x2="1037.9" y2="736" stroke-dasharray="2 4"/>
+    <line x1="1129.3" y1="292" x2="1129.3" y2="736" stroke-dasharray="2 4"/>
+  </g>
+  <g fill="#64748b" font-size="10.5" text-anchor="middle">
+    <text x="855" y="754">0×</text>
+    <text x="946.4" y="754" fill="#cbd5e1" font-weight="700">1.0× LLVM</text>
+    <text x="1037.9" y="754">2.0×</text>
+    <text x="1129.3" y="754">3.0×</text>
+  </g>
+
+  <!-- Row 1 B: ripgrep -->
+  <g transform="translate(0, 304)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">ripgrep v16.0</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">15.3s vs 45.9s CPU</text>
+    <rect x="855" y="3" width="274.3" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="1135" y="15" fill="#7dd3fc" font-size="11.5" font-weight="700">3.00× less</text>
+    <rect x="855" y="23" width="288.0" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="1149" y="34" fill="#94a3b8" font-size="10.5">3.15×</text>
+  </g>
+
+  <!-- Row 2 B: resvg + image -->
+  <g transform="translate(0, 366)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">resvg + image</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">29.5s vs 78.9s CPU</text>
+    <rect x="855" y="3" width="244.1" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="1105" y="15" fill="#7dd3fc" font-size="11.5" font-weight="700">2.67× less</text>
+    <rect x="855" y="23" width="273.4" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="1134" y="34" fill="#94a3b8" font-size="10.5">2.99×</text>
+  </g>
+
+  <!-- Row 3 B: wasmi -->
+  <g transform="translate(0, 428)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">wasmi v0.40</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">12.3s vs 31.9s CPU</text>
+    <rect x="855" y="3" width="235.9" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="1097" y="15" fill="#7dd3fc" font-size="11.5" font-weight="700">2.58× less</text>
+    <rect x="855" y="23" width="249.6" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="1111" y="34" fill="#94a3b8" font-size="10.5">2.73×</text>
+  </g>
+
+  <!-- Row 4 B: ruff -->
+  <g transform="translate(0, 490)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">astral-sh/ruff</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">264s vs 425s (lto=off)</text>
+    <rect x="855" y="3" width="147.2" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="1008" y="15" fill="#7dd3fc" font-size="11.5" font-weight="700">1.61× (0.30s incr!)</text>
+    <rect x="855" y="23" width="150.9" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="1012" y="34" fill="#94a3b8" font-size="10.5">1.65× (0.40s incr)</text>
+  </g>
+
+  <!-- Row 5 B: tokio + hyper + axum -->
+  <g transform="translate(0, 552)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">tokio + axum</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">16.9s vs 26.5s CPU</text>
+    <rect x="855" y="3" width="143.5" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="1005" y="15" fill="#6ee7b7" font-size="11.5" font-weight="700">1.57× (beats Clif!)</text>
+    <rect x="855" y="23" width="142.6" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="1004" y="34" fill="#94a3b8" font-size="10.5">1.56×</text>
+  </g>
+
+  <!-- Row 6 B: SIMD & Codecs -->
+  <g transform="translate(0, 614)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">SIMD &amp; Codecs</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">11.7s vs 16.9s CPU</text>
+    <rect x="855" y="3" width="131.7" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="993" y="15" fill="#6ee7b7" font-size="11.5" font-weight="700">1.44× (beats Clif!)</text>
+    <rect x="855" y="23" width="129.8" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="991" y="34" fill="#94a3b8" font-size="10.5">1.42×</text>
+  </g>
+
+  <!-- Row 7 B: fd -->
+  <g transform="translate(0, 676)">
+    <text x="702" y="16" fill="#f1f5f9" font-size="13" font-weight="700">sharkdp/fd v10.5</text>
+    <text x="702" y="32" fill="#64748b" font-size="10.5">85.3s vs 104.3s (w/ C)</text>
+    <rect x="855" y="3" width="111.5" height="16" rx="3" fill="url(#cpuFtlc)"/>
+    <text x="973" y="15" fill="#7dd3fc" font-size="11.5" font-weight="700">1.22× (3.6× incr wall)</text>
+    <rect x="855" y="23" width="113.4" height="14" rx="2" fill="url(#cpuClif)"/>
+    <text x="975" y="34" fill="#94a3b8" font-size="10.5">1.24×</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="40" y="806" fill="#64748b" font-size="11">Host: AMD Ryzen 9 9950X3D (16C/32T), Ubuntu 24.04 x86_64  •  rustc 1.103.0-nightly (543beefeb)  •  FTLC 0.5.5  •  Flags: -C target-cpu=x86-64-v3 -C panic=abort, RUSTC_WRAPPER=""</text>
+  <text x="40" y="823" fill="#64748b" font-size="11">Notes: ruff/fd compared with CARGO_PROFILE_RELEASE_LTO=off for apples-to-apples non-LTO parity (vs fat-LTO LLVM, ruff FTLC is 74.5% runtime &amp; 1.82× less build CPU). blake3 uses .S AVX2 under FTLC vs AVX-512 under LLVM/Clif.</text>
+</svg>

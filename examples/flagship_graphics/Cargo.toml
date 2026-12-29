@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "flagship_graphics"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+resvg = "0.45"
