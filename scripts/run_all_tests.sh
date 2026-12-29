@@ -32,5 +32,13 @@ for ex in cargo_shootout flagship_wasmi flagship_async flagship_simd_codecs flag
 done
 
 echo "============================================================"
+echo "4. cargo-ftlc CLI wrapper verification"
+echo "============================================================"
+"$ROOT/target/release/cargo-ftlc" --version
+"$ROOT/target/release/cargo-ftlc" run --release \
+    --manifest-path "$ROOT/examples/cargo_shootout/Cargo.toml" \
+    --target-dir "$TMP/cargo_ftlc_cli" --quiet
+
+echo "============================================================"
 echo "ALL TESTS & FLAGSHIP SMOKE CHECKS PASSED (0 DIFF)"
 echo "============================================================"

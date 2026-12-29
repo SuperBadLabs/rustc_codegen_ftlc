@@ -700,6 +700,8 @@ void ftlc_emit_unreachable(FtlcFn* f, FtlcBlock* b) {
 }
 
 int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
+    // Keep FTLC's internal worker pool single-threaded inside the self-hosted `0 %fs:` shared library.
+    Ftl::set_jobs(1);
     std::memset(out, 0, sizeof(*out));
     auto* h = new FtlcObjHandle;
 
@@ -727,37 +729,69 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
 
     h->code.assign(link.code, link.code + link.code_size);
 
-    // Map defined Function* -> index in h->funcs
+    // Map defined Function* -> index in h->funcs from exact LinkImage::func_spans (preserves ICF twins & entry offsets)
     UnorderedMap<const Function*, i32> fn_index;
-    h->funcs.reserve(m->mod.funcs.size());
-    for (Function* f : m->mod.funcs) {
-        if (f->text_pos < 0) continue;
-        i32 idx = i32(h->funcs.size());
-        fn_index.emplace(f, idx);
-        h->owned_names.push_back(f->name);
-        FtlcFuncSym fs{};
-        fs.name = nullptr; // patched after vector is finalized
-        fs.offset = uint64_t(f->text_pos);
-        fs.size = 0; // computed below from sorted offsets
-        if (f->attrs & FnAttr::Internal) {
-            fs.exported = 0;
-        } else {
-            auto it = m->func_export_kind.find(f);
-            fs.exported = (it != m->func_export_kind.end()) ? it->second : 1;
+    auto export_kind_of = [&](const Function* f) -> uint8_t {
+        if (f->attrs & FnAttr::Internal) return 0;
+        auto it = m->func_export_kind.find(f);
+        return (it != m->func_export_kind.end()) ? it->second : 1;
+    };
+    if (!link.func_spans.empty()) {
+        h->funcs.reserve(link.func_spans.size());
+        for (const auto& sp : link.func_spans) {
+            i32 idx = i32(h->funcs.size());
+            fn_index.emplace(sp.func, idx);
+            h->owned_names.push_back(sp.func->name);
+            FtlcFuncSym fs{};
+            fs.name = nullptr; // patched after vector is finalized
+            fs.offset = uint64_t(sp.func->text_pos);
+            fs.size = sp.folded_into ? 0 : uint64_t(sp.span_size);
+            fs.span_offset = sp.folded_into ? 0 : uint64_t(sp.span_start);
+            fs.entry_offset = sp.folded_into ? 0 : sp.entry_offset;
+            fs.align = sp.align ? sp.align : 16;
+            fs.fold_target = -1;
+            fs.exported = export_kind_of(sp.func);
+            h->funcs.push_back(fs);
         }
-        h->funcs.push_back(fs);
-    }
-    // Compute approximate function sizes from sorted offsets
-    if (!h->funcs.empty()) {
-        std::vector<size_t> order(h->funcs.size());
-        for (size_t k = 0; k < order.size(); ++k) order[k] = k;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return h->funcs[a].offset < h->funcs[b].offset;
-        });
-        for (size_t k = 0; k < order.size(); ++k) {
-            uint64_t start = h->funcs[order[k]].offset;
-            uint64_t end = (k + 1 < order.size()) ? h->funcs[order[k + 1]].offset : h->code.size();
-            h->funcs[order[k]].size = end >= start ? end - start : 0;
+        for (size_t k = 0; k < link.func_spans.size(); ++k) {
+            const auto& sp = link.func_spans[k];
+            if (sp.folded_into) {
+                auto it = fn_index.find(sp.folded_into);
+                if (it != fn_index.end()) {
+                    h->funcs[k].fold_target = it->second;
+                    h->funcs[k].entry_offset = h->funcs[size_t(it->second)].entry_offset;
+                }
+            }
+        }
+    } else {
+        h->funcs.reserve(m->mod.funcs.size());
+        for (Function* f : m->mod.funcs) {
+            if (f->text_pos < 0) continue;
+            i32 idx = i32(h->funcs.size());
+            fn_index.emplace(f, idx);
+            h->owned_names.push_back(f->name);
+            FtlcFuncSym fs{};
+            fs.name = nullptr;
+            fs.offset = uint64_t(f->text_pos);
+            fs.size = 0;
+            fs.span_offset = uint64_t(f->text_pos);
+            fs.entry_offset = 0;
+            fs.align = 16;
+            fs.fold_target = -1;
+            fs.exported = export_kind_of(f);
+            h->funcs.push_back(fs);
+        }
+        if (!h->funcs.empty()) {
+            std::vector<size_t> order(h->funcs.size());
+            for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return h->funcs[a].offset < h->funcs[b].offset;
+            });
+            for (size_t k = 0; k < order.size(); ++k) {
+                uint64_t start = h->funcs[order[k]].offset;
+                uint64_t end = (k + 1 < order.size()) ? h->funcs[order[k + 1]].offset : h->code.size();
+                h->funcs[order[k]].size = end >= start ? end - start : 0;
+            }
         }
     }
 

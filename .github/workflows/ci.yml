@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  FTLC_VERSION: "0.5.5"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Build & Test (ubuntu-24.04, x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout rustc_codegen_ftlc
+        uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Cache FTLC 0.5.5 binary & source
+        id: ftlc-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ftlc-bin
+            ftlc
+          key: ftlc-${{ env.FTLC_VERSION }}-x64-linux
+
+      - name: Download FTLC 0.5.5 (binary + source)
+        if: steps.ftlc-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .ftlc-bin
+          curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VERSION}/ftlc-x64-linux" \
+            -o .ftlc-bin/ftlc
+          chmod +x .ftlc-bin/ftlc
+          git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
+
+      - name: Build libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
+        run: |
+          FTLC_BIN="$PWD/.ftlc-bin/ftlc" bash capi/build_backend.sh
+
+      - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
+        run: |
+          RUSTC_WRAPPER="" cargo +nightly build --release --workspace
+
+      - name: Run full test & flagship smoke suite (0 DIFF)
+        run: |
+          bash scripts/run_all_tests.sh

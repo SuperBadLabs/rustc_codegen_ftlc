@@ -357,6 +357,21 @@ patch(
 )
 patch(
     "src/backend/backend.h",
+    "    Vec<FuncDebug> funcs;\n",
+    """    struct FuncSpan {
+        IR::Function* func = nullptr;
+        IR::Function* folded_into = nullptr;
+        u32 span_start = 0;
+        u32 span_size = 0;
+        u32 entry_offset = 0;
+        u32 align = 16;
+    };
+    Vec<FuncDebug> funcs;
+    Vec<FuncSpan> func_spans;
+""",
+)
+patch(
+    "src/backend/backend.h",
     "    void write(const char* path);\n",
     "    void write(const char* path);\n    const struct LinkImage& finish_image();\n",
 )
@@ -367,6 +382,58 @@ patch(
 )
 
 # 6. src/arch/x64/codegen.cpp
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (Function* same = fold_into(f, fc, pooled)) {
+            f->text_pos = same->text_pos;
+            return;
+        }
+        if (!f->fnptr_table.empty()) append_table(f);
+        const usize entry_align = fc.line_aligned ? 64 : optimize && !fc.never ? 16 : 1;
+        while (a.pos() & (entry_align - 1)) a.byte(0x90);
+        if (fc.line_aligned) link.code_align = max<u32>(link.code_align, 64);
+        if (f->align > 16) {
+            while ((a.pos() + fc.entry) % f->align) a.byte(0x90);
+            link.code_align = max(link.code_align, f->align);
+        }
+        usize base = a.pos();
+        f->text_pos = i64(base + fc.entry);
+        a.code.resize(base + fc.a.code.size());
+        if (!fc.a.code.empty()) std::memcpy(a.code.data() + base, fc.a.code.data(), fc.a.code.size());""",
+    """        if (Function* same = fold_into(f, fc, pooled)) {
+            f->text_pos = same->text_pos;
+            if (mod && mod->object_mode) link.func_spans.push_back({f, same, 0, 0, 0, 16});
+            return;
+        }
+        const usize entry_align = fc.line_aligned ? 64 : optimize && !fc.never ? 16 : 1;
+        usize span_start = a.pos();
+        if (!f->fnptr_table.empty()) {
+            while (a.pos() % 8) a.byte(0xCC);
+            span_start = a.pos();
+            append_table(f);
+            while (a.pos() & (entry_align - 1)) a.byte(0x90);
+        } else {
+            while (a.pos() & (entry_align - 1)) a.byte(0x90);
+            if (f->align > 16) {
+                while ((a.pos() + fc.entry) % f->align) a.byte(0x90);
+            }
+            span_start = a.pos();
+        }
+        if (fc.line_aligned) link.code_align = max<u32>(link.code_align, 64);
+        if (f->align > 16) {
+            while ((a.pos() + fc.entry) % f->align) a.byte(0x90);
+            link.code_align = max(link.code_align, f->align);
+        }
+        usize base = a.pos();
+        f->text_pos = i64(base + fc.entry);
+        a.code.resize(base + fc.a.code.size());
+        if (!fc.a.code.empty()) std::memcpy(a.code.data() + base, fc.a.code.data(), fc.a.code.size());
+        if (mod && mod->object_mode) {
+            u32 salign = u32(max<usize>(entry_align, f->align > 16 ? f->align : 16));
+            link.func_spans.push_back({f, nullptr, u32(span_start), u32(a.pos() - span_start),
+                                       u32(usize(f->text_pos) - span_start), salign});
+        }""",
+)
 patch(
     "src/arch/x64/codegen.cpp",
     "    bool rel = false;\n    bool image = false;\n};",

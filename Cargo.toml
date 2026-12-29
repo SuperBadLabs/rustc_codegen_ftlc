@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/ftlc-sys",
     "crates/rustc_codegen_ftlc",
+    "crates/cargo-ftlc",
 ]

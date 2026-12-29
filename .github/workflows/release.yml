@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  FTLC_VERSION: "0.5.5"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    name: Package & Publish (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout rustc_codegen_ftlc
+        uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
+
+      - name: Download FTLC 0.5.5 (binary + source)
+        run: |
+          mkdir -p .ftlc-bin
+          curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VERSION}/ftlc-x64-linux" \
+            -o .ftlc-bin/ftlc
+          chmod +x .ftlc-bin/ftlc
+          git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
+
+      - name: Build libftlc_backend.so & workspace
+        run: |
+          FTLC_BIN="$PWD/.ftlc-bin/ftlc" bash capi/build_backend.sh
+          RUSTC_WRAPPER="" cargo +nightly build --release --workspace
+
+      - name: Verify release artifacts (0 DIFF)
+        run: |
+          bash scripts/run_all_tests.sh
+
+      - name: Stage tarball & SHA256SUMS
+        run: |
+          PKG="rustc_codegen_ftlc-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib"
+          cp target/release/cargo-ftlc "dist/${PKG}/bin/"
+          cp target/release/librustc_codegen_ftlc.so "dist/${PKG}/lib/"
+          cp build/libftlc_backend.so "dist/${PKG}/lib/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
+          (
+            cd dist
+            tar -czf "${PKG}.tar.gz" "${PKG}"
+            sha256sum "${PKG}.tar.gz" > SHA256SUMS
+          )
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PKG="rustc_codegen_ftlc-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/${PKG}.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "rustc_codegen_ftlc ${GITHUB_REF_NAME}" \
+            --generate-notes

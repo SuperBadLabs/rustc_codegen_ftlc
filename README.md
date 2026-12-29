@@ -21,13 +21,15 @@ Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.1
 
 | Flagship Project (Crates) | Cold Build CPU: LLVM vs **FTLC** vs Clif | Build CPU vs LLVM | `.text` Size: LLVM / **FTLC** / Clif | Runtime vs **LLVM 23 `-O3`** | Runtime vs **Cranelift `-O3`** | Verification |
 |---|---|---:|---|---:|---:|---|
-| **`BurntSushi/ripgrep v16.0.0`** (40+ crates) | `45.9s` vs **`15.3s`** vs `14.6s` | **`3.00×` less** | `2.42` / **`5.54`** / `6.52 MB` | **`85.4%`** (`1.17×` gap) | **`37.85×` faster** | `0 DIFF` • `815/815` tests |
-| **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `104.3s` vs **`85.3s`** vs `84.4s` | **`1.22×` less** (`3.6×` incr) | `2.51` / **`5.33`** / `6.34 MB` | **`85.4%`** (`1.17×` gap) | **`1.52×` faster** | `0 DIFF` • `170/170` tests |
-| **`tokio + hyper + axum`** (51 crates) | `26.5s` vs **`16.9s`** vs `17.0s` | **`1.57×` less** (beats Clif) | `0.84` / **`2.27`** / `2.44 MB` | **`83.6%`** (`1.20×` gap) | **`1.54×` faster** | `0 DIFF` (30k HTTP + 50k tasks) |
-| **`astral-sh/ruff v0.17.8`** (253 crates) | `425.4s` vs **`263.7s`** vs `257.9s` | **`1.61×` less** (`0.30s` incr) | `16.65` / **`43.67`** / `52.80 MB` | **`79.3%`** (`1.26×` gap) | **`3.24×` faster** | `0 DIFF` • `325/325` tests |
-| **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `16.9s` vs **`11.7s`** vs `11.9s` | **`1.44×` less** (beats Clif) | `0.54` / **`1.08`** / `1.22 MB` | **`72.4%`** (`1.38×` gap) | **`2.33×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
-| **`wasmi v0.40.0`** (25 crates, WASM VM) | `31.9s` vs **`12.3s`** vs `11.7s` | **`2.58×` less** (`1.75×` wall) | `2.31` / **`5.47`** / `6.45 MB` | **`64.5%`** (`1.55×` gap) | **`4.02×` faster** | `0 DIFF` (4 WASM kernels) |
-| **`resvg + tiny-skia + image`** (72 crates) | `78.9s` vs **`29.5s`** vs `26.4s` | **`2.67×` less** | `2.84` / `15.04` / `9.79 MB` | `13.5%` (`7.41×` gap) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+| **`BurntSushi/ripgrep v16.0.0`** (40+ crates) | `43.6s` vs **`14.6s`** vs `14.4s` | **`2.99×` less** (`3.55s` wall) | `2.42` / **`4.39`** (`−33%` vs Clif) / `6.52 MB` | **`82.6%`** (`1.21×` gap) | **`42.98×` faster** | `0 DIFF` • `815/815` tests |
+| **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.0s` vs **`84.3s`** vs `83.8s` | **`1.21×` less** (`0.73s` incr) | `2.53` / **`4.43`** (`−30%` vs Clif) / `6.34 MB` | **`96.1%`** (`1.04×` gap) | **`1.66×` faster** | `0 DIFF` • `170/170` tests |
+| **`tokio + hyper + axum`** (51 crates) | `26.5s` vs **`16.9s`** vs `17.0s` | **`1.57×` less** (beats Clif) | `0.84` / **`2.27`** (`−7%` vs Clif) / `2.44 MB` | **`83.6%`** (`1.20×` gap) | **`1.54×` faster** | `0 DIFF` (30k HTTP + 50k tasks) |
+| **`astral-sh/ruff v0.17.8`** (253 crates) | `422.5s` vs **`260.6s`** vs `253.1s` | **`1.62×` less** (`0.31s` incr) | `16.65` / **`34.37`** (`−35%` vs Clif) / `52.83 MB` | **`84.0%`** (`1.19×` gap) | **`3.23×` faster** | `0 DIFF` • `325/325` tests |
+| **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `16.9s` vs **`11.7s`** vs `11.9s` | **`1.44×` less** (beats Clif) | `0.54` / **`1.08`** (`−11%` vs Clif) / `1.22 MB` | **`72.4%`** (`1.38×` gap) | **`2.33×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
+| **`wasmi v0.40.0`** (25 crates, WASM VM) | `31.9s` vs **`12.3s`** vs `11.7s` | **`2.58×` less** (`1.75×` wall) | `2.31` / **`5.47`** (`−15%` vs Clif) / `6.45 MB` | **`64.5%`** (`1.55×` gap) | **`4.02×` faster** | `0 DIFF` (4 WASM kernels) |
+| **`resvg + tiny-skia + image`** (72 crates) | `79.9s` vs **`29.9s`** vs `26.9s` | **`2.67×` less** | `2.84` / **`5.93`** (`−39%` vs Clif) / `9.79 MB` | `13.5%` (`7.41×` gap) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+
+> **`v0.2.0` Per-Function ELF Sections (`.text.<sym>` + ICF Aliasing):** Splitting each function into its own `.text.<sym>` section for `rust-lld --gc-sections` cut FTLC `.text` size dramatically vs `v0.1.0` — **`resvg`/`image` `−60.6%`** (`15.04 → 5.93 MB`), **`ruff` `−21.3%`** (`43.67 → 34.37 MB`), **`ripgrep` `−20.7%`** (`5.54 → 4.39 MB`), and **`fd` `−16.9%`** (`5.33 → 4.43 MB`) — making FTLC **30–40% smaller than Cranelift** across all major apps while improving L1 instruction-cache locality (`fd` jumped `85.4% → 96.1%`, `ruff` jumped `79.3% → 84.0%` of LLVM 23 `-O3`!).
 
 ### Additional Benchmarks
 
@@ -68,34 +70,41 @@ rust-lld / cc                 (Standard Rust linking into native PIE executables
 - Linux `x86_64` with `rustc` nightly + `rustc-dev` & `llvm-tools` components (`rust-toolchain.toml` pins the expected components).
 - [FTLC `0.5.5`](https://github.com/rysana-os/ftlc) binary (`ftlc`) and a local clone of `ftlc` source in `./ftlc`.
 
-### 2. Build `libftlc_backend.so` and `librustc_codegen_ftlc.so`
+### 2. Install Prebuilt Release or Build From Source
+
+**Option A — Prebuilt Linux `x86_64` tarball (`v0.2.0+`):**
+```bash
+tar -xzf rustc_codegen_ftlc-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+export PATH="$PWD/rustc_codegen_ftlc-v0.2.0-x86_64-unknown-linux-gnu/bin:$PATH"
+cargo ftlc --version
+```
+
+**Option B — Build from source:**
 ```bash
 # Clone upstream ftlc 0.5.5 if not already present
-git clone https://github.com/rysana-os/ftlc.git ftlc
+git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
 
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the rustc CodegenBackend plugin
-cargo +nightly build --release
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
+cargo +nightly build --release --workspace
 ```
 
-### 3. Compile Any Rust / Cargo Project with FTLC
+### 3. Compile Any Rust / Cargo Project with `cargo ftlc`
 ```bash
+# 1-command drop-in Cargo wrapper (auto-discovers .so files, sets target/LTO/panic=abort/AVX2)
+cargo ftlc build --release
+cargo ftlc run --release
+cargo ftlc test --release --lib
+
+# Overrides (optional)
+FTLC_TARGET_CPU=x86-64 cargo ftlc build --release
+FTLC_TOOLCHAIN=nightly cargo ftlc test --release
+
+# Or invoke rustc directly:
 export FTLC_SO="$(pwd)/target/release/librustc_codegen_ftlc.so"
-
-# Single file
 rustc +nightly -Z codegen-backend="$FTLC_SO" -C opt-level=3 -C target-cpu=x86-64-v3 -C panic=abort hello.rs
-
-# Any Cargo workspace (set CARGO_PROFILE_RELEASE_LTO=off if Cargo.toml enables fat LTO)
-CARGO_PROFILE_RELEASE_LTO=off \
-RUSTFLAGS="-Z codegen-backend=$FTLC_SO -C target-cpu=x86-64-v3 -C panic=abort" \
-  cargo +nightly build --release --target x86_64-unknown-linux-gnu
-
-# Run upstream unit tests
-CARGO_PROFILE_RELEASE_LTO=off \
-RUSTFLAGS="-Z codegen-backend=$FTLC_SO -C target-cpu=x86-64-v3 -C panic=abort -Z panic-abort-tests" \
-  cargo +nightly test --release --lib --target x86_64-unknown-linux-gnu
 ```
 
 ### 4. Run the Verification & Shootout Suites
@@ -116,10 +125,11 @@ bash scripts/run_ruff_fd_shootout.sh
 
 ---
 
-## Current Limitations & Roadmap (v0.1)
+## Current Limitations & Roadmap (`v0.2.0`)
 
-- **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with `-C panic=abort`.
-- **No Fat LTO:** Set `CARGO_PROFILE_RELEASE_LTO=off` for workspaces specifying `lto = true`/`"fat"` (`thin_lto_supported` is disabled automatically).
+- **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with `-C panic=abort` (handled automatically by `cargo ftlc`).
+- **Single-Threaded per `rustc` Process:** The self-hosted `0 %fs:` `libftlc_backend.so` disables internal multi-threading (`Ftl::set_jobs(1)`) and keeps `ftlc_sys::Module` `!Send + !Sync`. Cargo still parallelizes cleanly across crates via separate `rustc` processes.
+- **No Fat LTO:** Set `CARGO_PROFILE_RELEASE_LTO=off` (handled automatically by `cargo ftlc`) for workspaces specifying `lto = true`/`"fat"` (`thin_lto_supported` is disabled automatically).
 - **No Unwinding / DWARF Debuginfo:** `panic=unwind` (`.eh_frame`) and DWARF debug info are not yet emitted.
 - **Inline Assembly Policy:** Supports `syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, and compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.
 - **Roadmap:** Linux & macOS `aarch64` via FTLC's ARM64 backend, scalar pixel-loop vectorization (`resvg`/`image`), and DWARF/unwind support.

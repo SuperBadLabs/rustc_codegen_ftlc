@@ -101,6 +101,7 @@ impl CodegenBackend for FtlcCodegenBackend {
         let cpu = self.target_cpu(tcx.sess);
         let enable_avx2 = cpu != "x86-64";
 
+        // Keep all calls into the self-hosted `0 %fs:` libftlc_backend.so on rustc's main thread.
         let compile_items = |cgu_name: String,
                              items: Vec<(MonoItem<'tcx>, u8, bool)>,
                              entry_cgu: Option<&CodegenUnit<'tcx>>,

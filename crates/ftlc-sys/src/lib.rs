@@ -152,6 +152,10 @@ pub struct FtlcFuncSym {
     pub name: *const c_char,
     pub offset: u64,
     pub size: u64,
+    pub span_offset: u64,
+    pub entry_offset: u32,
+    pub align: u32,
+    pub fold_target: i32,
     pub exported: u8,
 }
 

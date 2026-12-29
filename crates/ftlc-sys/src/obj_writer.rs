@@ -18,7 +18,6 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
     // Mark non-executable stack (.note.GNU-stack, empty PROGBITS, flags=0) to silence ld warning
     let _gnu_stack = obj.add_section(vec![], b".note.GNU-stack".to_vec(), object::SectionKind::Linker);
 
-    let text_sec = obj.section_id(StandardSection::Text);
     let rodata_sec = obj.section_id(StandardSection::ReadOnlyData);
     let relro_sec = obj.section_id(StandardSection::ReadOnlyDataWithRel);
     let data_sec = obj.section_id(StandardSection::Data);
@@ -26,27 +25,24 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
     let tdata_sec = obj.section_id(StandardSection::Tls);
     let tbss_sec = obj.section_id(StandardSection::UninitializedTls);
 
-    // 1. Emit .text bytes
+    // 1. Function symbols & per-function ELF sections (.text.<sym>) for --gc-sections
     let code_slice = if res.code.is_null() || res.code_size == 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(res.code, res.code_size) }
     };
-    let text_base = if !code_slice.is_empty() {
-        obj.append_section_data(text_sec, code_slice, (res.code_align as u64).max(16))
-    } else {
-        0
-    };
-
-    // 2. Define function symbols
     let funcs = if res.funcs.is_null() || res.n_funcs == 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(res.funcs, res.n_funcs) }
     };
     let mut func_syms: Vec<SymbolId> = Vec::with_capacity(funcs.len());
+    let mut func_sec: Vec<Option<(SectionId, u64)>> = vec![None; funcs.len()];
+    let mut span_table: Vec<(u64, u64, SectionId)> = Vec::with_capacity(funcs.len());
     let mut defined_sym_by_name: HashMap<String, SymbolId> = HashMap::new();
+    let mut placeholder_syms: Vec<Option<SymbolId>> = vec![None; funcs.len()];
 
+    // Pass 1: emit one .text.<name> section per canonical (non-folded) function span
     for (i, f) in funcs.iter().enumerate() {
         let raw_name = unsafe { cstr_to_str(f.name) };
         let name = if raw_name.is_empty() {
@@ -54,6 +50,72 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         } else {
             raw_name.to_string()
         };
+        if f.fold_target >= 0 {
+            continue;
+        }
+        let scope = if f.exported != 0 {
+            SymbolScope::Linkage
+        } else {
+            SymbolScope::Compilation
+        };
+        let sec_name = format!(".text.{name}");
+        let sec = obj.add_section(vec![], sec_name.into_bytes(), object::SectionKind::Text);
+        let start = f.span_offset as usize;
+        let end = start.saturating_add(f.size as usize);
+        if end > code_slice.len() {
+            return Err(format!(
+                "function {name} span [{start}..{end}) exceeds code buffer len {}",
+                code_slice.len()
+            ));
+        }
+        let align = (f.align as u64).max(16);
+        let sec_off = if end > start {
+            obj.append_section_data(sec, &code_slice[start..end], align)
+        } else {
+            0
+        };
+        let entry_val = sec_off + f.entry_offset as u64;
+        let sym_size = f.size.saturating_sub(f.entry_offset as u64);
+        let sym = obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: entry_val,
+            size: sym_size,
+            kind: SymbolKind::Text,
+            scope,
+            weak: f.exported == 2,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        placeholder_syms[i] = Some(sym);
+        func_sec[i] = Some((sec, entry_val));
+        if end > start {
+            span_table.push((f.span_offset, f.span_offset + f.size, sec));
+        }
+        defined_sym_by_name.insert(name, sym);
+    }
+
+    // Pass 2: emit ICF-folded twins as symbol aliases inside their canonical twin's section
+    for (i, f) in funcs.iter().enumerate() {
+        if f.fold_target < 0 {
+            continue;
+        }
+        let raw_name = unsafe { cstr_to_str(f.name) };
+        let name = if raw_name.is_empty() {
+            format!(".Lfn_{i}")
+        } else {
+            raw_name.to_string()
+        };
+        let mut canon = f.fold_target as usize;
+        let mut hops = 0usize;
+        while canon < funcs.len() && funcs[canon].fold_target >= 0 && hops < funcs.len() {
+            canon = funcs[canon].fold_target as usize;
+            hops += 1;
+        }
+        let (canon_sec, canon_val) = func_sec
+            .get(canon)
+            .and_then(|x| *x)
+            .ok_or_else(|| format!("folded function {name} targets missing canonical idx {canon}"))?;
+        let canon_f = &funcs[canon];
         let scope = if f.exported != 0 {
             SymbolScope::Linkage
         } else {
@@ -61,17 +123,23 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         };
         let sym = obj.add_symbol(Symbol {
             name: name.as_bytes().to_vec(),
-            value: text_base + f.offset,
-            size: f.size,
+            value: canon_val,
+            size: canon_f.size.saturating_sub(canon_f.entry_offset as u64),
             kind: SymbolKind::Text,
             scope,
             weak: f.exported == 2,
-            section: SymbolSection::Section(text_sec),
+            section: SymbolSection::Section(canon_sec),
             flags: SymbolFlags::None,
         });
-        func_syms.push(sym);
+        placeholder_syms[i] = Some(sym);
+        func_sec[i] = Some((canon_sec, canon_val));
         defined_sym_by_name.insert(name, sym);
     }
+
+    for s in placeholder_syms {
+        func_syms.push(s.expect("every func must have a symbol"));
+    }
+    span_table.sort_unstable_by_key(|&(start, _, _)| start);
 
     // Helper for undefined external symbols (deduplicated by name)
     let mut extern_syms: HashMap<String, SymbolId> = HashMap::new();
@@ -271,10 +339,22 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
             RELOC_GOTTPOFF => (elf::R_X86_64_GOTTPOFF, cr.addend - 4),
             k => return Err(format!("unknown code reloc kind {k}")),
         };
+        let cr_off = cr.offset as u64;
+        let idx = span_table.partition_point(|&(start, _, _)| start <= cr_off);
+        let (span_start, span_end, fn_sec) = if idx > 0 {
+            span_table[idx - 1]
+        } else {
+            return Err(format!("code reloc at offset {cr_off} precedes all function spans"));
+        };
+        if cr_off < span_start || cr_off >= span_end {
+            return Err(format!(
+                "code reloc at offset {cr_off} falls outside nearest function span [{span_start}..{span_end})"
+            ));
+        }
         obj.add_relocation(
-            text_sec,
+            fn_sec,
             Relocation {
-                offset: text_base + cr.offset as u64,
+                offset: cr_off - span_start,
                 symbol: target_sym,
                 addend,
                 flags: RelocationFlags::Elf { r_type },

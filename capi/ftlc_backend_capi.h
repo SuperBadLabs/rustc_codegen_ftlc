@@ -132,9 +132,13 @@ enum FtlcTargetKind {
 
 typedef struct FtlcFuncSym {
     const char* name;
-    uint64_t offset;
-    uint64_t size;
-    uint8_t exported;
+    uint64_t offset;       /* entry point offset in res->code (f->text_pos) */
+    uint64_t size;         /* span byte length (0 if folded twin) */
+    uint64_t span_offset;  /* start of function byte slice in res->code */
+    uint32_t entry_offset; /* offset of symbol entry within span */
+    uint32_t align;        /* required section alignment (>= 16) */
+    int32_t fold_target;   /* -1 if own span; else index into funcs[] of canonical twin */
+    uint8_t exported;      /* 0=internal, 1=global, 2=weak */
 } FtlcFuncSym;
 
 typedef struct FtlcGlobalReloc {
