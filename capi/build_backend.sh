@@ -61,7 +61,7 @@ if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
     echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
     "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
         ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
-        -DFTL_ARCH_A64 -DFTL_OS_MACOS -D__ftl_host_os__=1 \
+        -DFTL_ARCH_A64 -DFTL_OS_MACOS -D__ftl_host_os__=1 -DFTLC_SYSTEM_MALLOC=1 \
         -install_name @rpath/libftlc_backend.dylib \
         -I"$FTLC_DIR/src" \
         -I"$ROOT/capi" \
@@ -78,7 +78,7 @@ if [[ "$OS" == "Linux" && "$ARCH" == "aarch64" ]]; then
     CXX_BIN="${CXX:-g++}"
     echo "==> Building $OUT_DIR/libftlc_backend.so (aarch64 Linux) with $CXX_BIN (-O3 -shared)"
     "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
-        -DFTL_ARCH_A64 -DFTL_OS_LINUX \
+        -DFTL_ARCH_A64 -DFTL_OS_LINUX -DFTLC_SYSTEM_MALLOC=1 \
         -I"$FTLC_DIR/src" \
         -I"$ROOT/capi" \
         "$ROOT/capi/ftlc_backend_unity.cpp" \
