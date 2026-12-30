@@ -249,7 +249,7 @@ pub struct FtlcApi {
     ) -> *mut FtlcFn,
     pub func_set_inline_hint: unsafe extern "C" fn(*mut FtlcFn, c_int, c_int),
     pub func_set_sret_size: unsafe extern "C" fn(*mut FtlcFn, u32),
-    pub func_set_param_attrs: unsafe extern "C" fn(*mut FtlcFn, i32, c_int, u32, c_int),
+    pub func_set_param_attrs: unsafe extern "C" fn(*mut FtlcFn, i32, c_int, u32, c_int, c_int),
     pub func_set_link_section: unsafe extern "C" fn(*mut FtlcMod, *mut FtlcFn, *const c_char, c_int),
     pub global_set_link_section: unsafe extern "C" fn(*mut FtlcMod, i32, *const c_char, c_int),
     pub block_set_cold: unsafe extern "C" fn(*mut FtlcBlock, c_int),
@@ -284,7 +284,12 @@ pub struct FtlcApi {
     pub emit_call_indirect: unsafe extern "C" fn(
         *mut FtlcMod, *mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, *const *mut FtlcInst, usize,
     ) -> *mut FtlcInst,
+    pub emit_call_indirect_stack: unsafe extern "C" fn(
+        *mut FtlcMod, *mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, *const *mut FtlcInst, usize, u64,
+    ) -> *mut FtlcInst,
     pub emit_call_hi: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst) -> *mut FtlcInst,
+    pub emit_gop: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, i64, *mut FtlcInst, *mut FtlcInst) -> *mut FtlcInst,
+    pub emit_rdtsc: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock) -> *mut FtlcInst,
     pub emit_phi: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8) -> *mut FtlcInst,
     pub phi_add_incoming: unsafe extern "C" fn(*mut FtlcInst, *mut FtlcInst),
     pub emit_atomic: unsafe extern "C" fn(
@@ -394,7 +399,10 @@ impl FtlcApi {
                 emit_memcopy: sym!(b"ftlc_emit_memcopy\0"),
                 emit_call: sym!(b"ftlc_emit_call\0"),
                 emit_call_indirect: sym!(b"ftlc_emit_call_indirect\0"),
+                emit_call_indirect_stack: sym!(b"ftlc_emit_call_indirect_stack\0"),
                 emit_call_hi: sym!(b"ftlc_emit_call_hi\0"),
+                emit_gop: sym!(b"ftlc_emit_gop\0"),
+                emit_rdtsc: sym!(b"ftlc_emit_rdtsc\0"),
                 emit_phi: sym!(b"ftlc_emit_phi\0"),
                 phi_add_incoming: sym!(b"ftlc_phi_add_incoming\0"),
                 emit_atomic: sym!(b"ftlc_emit_atomic\0"),
@@ -518,8 +526,8 @@ impl Module {
         unsafe { (self.api.func_set_sret_size)(f, sret_size) };
     }
 
-    pub fn func_set_param_attrs(&mut self, f: *mut FtlcFn, param_idx: i32, is_restrict: bool, deref_bytes: u32, is_nonnull: bool) {
-        unsafe { (self.api.func_set_param_attrs)(f, param_idx, is_restrict as c_int, deref_bytes, is_nonnull as c_int) };
+    pub fn func_set_param_attrs(&mut self, f: *mut FtlcFn, param_idx: i32, is_restrict: bool, deref_bytes: u32, is_nonnull: bool, is_on_stack: bool) {
+        unsafe { (self.api.func_set_param_attrs)(f, param_idx, is_restrict as c_int, deref_bytes, is_nonnull as c_int, is_on_stack as c_int) };
     }
 
     pub fn func_set_link_section(&mut self, f: *mut FtlcFn, section: Option<&str>, is_used: bool) {

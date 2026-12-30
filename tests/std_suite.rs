@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::convert::TryInto;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -277,6 +278,160 @@ fn test_wave6_upcast_narrow_trunc() -> u64 {
     acc ^ (s1 << 16) ^ (s2 << 8) ^ s3 ^ u64_max ^ mul_boundary ^ mul_ovf
 }
 
+#[inline(never)]
+fn div_rem_i128(a: i128, b: i128) -> (i128, i128) {
+    (a / b, a % b)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct BitSet256([u128; 2]);
+
+#[inline(never)]
+fn bitset_from_bytes(b: &[u8; 32]) -> BitSet256 {
+    let lo = u128::from_le_bytes(b[0..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(b[16..32].try_into().unwrap());
+    BitSet256([lo, hi])
+}
+
+#[inline(never)]
+fn bitset_roundtrip(b: &[u8; 32]) -> (u128, u128) {
+    let s = bitset_from_bytes(std::hint::black_box(b));
+    (s.0[0], s.0[1])
+}
+
+#[inline(never)]
+fn f32_snan_cmp() -> u64 {
+    let snan_pos = f32::from_bits(0x7f80_0001);
+    let qnan_pos = f32::from_bits(0x7fc0_0000);
+    let snan_neg = f32::from_bits(0xff80_0001);
+    let qnan_neg = f32::from_bits(0xffc0_0000);
+    let c1 = (snan_pos.total_cmp(&qnan_pos) as i8 + 1) as u64;
+    let c2 = (qnan_pos.total_cmp(&snan_pos) as i8 + 1) as u64;
+    let c3 = (snan_neg.total_cmp(&qnan_neg) as i8 + 1) as u64;
+    let c4 = (qnan_neg.total_cmp(&snan_neg) as i8 + 1) as u64;
+    c1 | (c2 << 2) | (c3 << 4) | (c4 << 6)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.2,avx2")]
+unsafe fn test_v032_x86_intrinsics() -> u64 {
+    use std::arch::x86_64::*;
+    let a = _mm_set_epi64x(0x0123_4567_89ab_cdefu64 as i64, 0xfedc_ba98_7654_3210u64 as i64);
+    let b = _mm_set_epi64x(0x1111_2222_3333_4444u64 as i64, 0x5555_6666_7777_8888u64 as i64);
+    let p10 = _mm_clmulepi64_si128::<0x10>(a, b);
+    let p11 = _mm_clmulepi64_si128::<0x11>(a, b);
+    let pcl = (_mm_extract_epi64::<0>(p10) as u64)
+        ^ (_mm_extract_epi64::<1>(p10) as u64)
+        ^ (_mm_extract_epi64::<0>(p11) as u64)
+        ^ (_mm_extract_epi64::<1>(p11) as u64);
+
+    let mut out_s = 0u64;
+    let bout = _subborrow_u64(1, 0, 5, &mut out_s);
+    let mut out_a = 0u64;
+    let cout = _addcarry_u64(1, u64::MAX, 0, &mut out_a);
+    let carry_acc = out_s ^ (bout as u64) ^ out_a.rotate_left(7) ^ ((cout as u64) << 1);
+
+    let va = _mm256_set1_epi8(0x7fu8 as i8);
+    let vb = _mm256_set1_epi8(0x02u8 as i8);
+    let vavg = _mm256_avg_epu8(va, vb);
+    let avg_lo = _mm256_extract_epi64::<0>(vavg) as u64;
+
+    let crc = _mm_crc32_u8(0xdead_beef, 0x42) as u64;
+
+    let t1 = _rdtsc();
+    let t2 = _rdtsc();
+    let tsc_ok = (t2 >= t1) as u64;
+
+    pcl ^ carry_acc ^ avg_lo ^ crc ^ tsc_ok
+}
+
+#[inline(never)]
+fn opt_i128_rt(x: Option<i128>) -> Option<i128> {
+    x
+}
+
+#[inline(never)]
+fn pair_i128_bool(p: (i128, bool)) -> (i128, bool) {
+    (p.0.wrapping_add(1), !p.1)
+}
+
+#[inline(never)]
+fn pair_bool_i128(p: (bool, i128)) -> i128 {
+    if p.0 { p.1 } else { -1 }
+}
+
+#[inline(never)]
+fn match_i128(x: i128) -> u64 {
+    match x {
+        i128::MIN => 11,
+        0 => 22,
+        1 => 33,
+        _ => 44,
+    }
+}
+
+#[inline(never)]
+fn test_v032_regressions() -> u64 {
+    let (q, r) = div_rem_i128(std::hint::black_box(-100i128), std::hint::black_box(7i128));
+    assert_eq!((q, r), (-14, -2));
+    let (q2, r2) = div_rem_i128(std::hint::black_box(-3i128), std::hint::black_box(2i128));
+    assert_eq!((q2, r2), (-1, -1));
+    assert_eq!(opt_i128_rt(std::hint::black_box(Some(10))), Some(10));
+    assert_eq!(opt_i128_rt(std::hint::black_box(Some(i128::MIN))), Some(i128::MIN));
+    assert_eq!(opt_i128_rt(std::hint::black_box(None)), None);
+    assert_eq!(pair_i128_bool(std::hint::black_box((i128::MIN, true))), (i128::MIN + 1, false));
+    assert_eq!(pair_bool_i128(std::hint::black_box((true, i128::MIN))), i128::MIN);
+    assert_eq!(match_i128(std::hint::black_box(i128::MIN)), 11);
+    assert_eq!(match_i128(std::hint::black_box(0)), 22);
+    assert_eq!(match_i128(std::hint::black_box(1)), 33);
+    assert_eq!(match_i128(std::hint::black_box(7)), 44);
+    let nz: Option<std::num::NonZeroI128> = std::num::NonZeroI128::new(std::hint::black_box(1i128 << 80));
+    assert_eq!(nz.map(|v| v.get()), Some(1i128 << 80));
+    assert_eq!(std::hint::black_box(i128::MIN).to_string(), "-170141183460469231731687303715884105728");
+    assert_eq!(std::hint::black_box(-10i128).div_euclid(std::hint::black_box(-3i128)), 4);
+    assert_eq!((-10i32).div_euclid(-3), 4);
+    assert_eq!((-10i32).clamp(5, 10), 5);
+    assert_eq!((-10i16).div_euclid(-3), 4);
+    assert_eq!((-10i8).div_euclid(-3), 4);
+    assert_eq!(std::hint::black_box(5i128).saturating_neg(), -5);
+    assert_eq!(std::hint::black_box(i128::MIN).saturating_neg(), i128::MAX);
+    assert_eq!(std::hint::black_box(u128::MAX).saturating_add(1), u128::MAX);
+    assert_eq!(std::hint::black_box(0u128).saturating_sub(1), 0);
+    assert_eq!(std::hint::black_box(i128::MAX).saturating_add(1), i128::MAX);
+    assert_eq!(std::hint::black_box(i128::MIN).saturating_sub(1), i128::MIN);
+    let mut raw = [0u8; 32];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+    }
+    let (lo, hi) = bitset_roundtrip(&raw);
+    assert_eq!(lo, u128::from_le_bytes(raw[0..16].try_into().unwrap()));
+    assert_eq!(hi, u128::from_le_bytes(raw[16..32].try_into().unwrap()));
+
+    let rev = (0x0123_4567_89ab_cdef_fedc_ba98_7654_3210i128).reverse_bits();
+    let scmp = f32_snan_cmp();
+
+    #[cfg(target_arch = "x86_64")]
+    let x86 = if is_x86_feature_detected!("pclmulqdq")
+        && is_x86_feature_detected!("sse4.2")
+        && is_x86_feature_detected!("avx2")
+    {
+        unsafe { test_v032_x86_intrinsics() }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let x86 = 0u64;
+
+    (q as u64)
+        ^ (r as u64)
+        ^ (lo as u64)
+        ^ ((hi >> 64) as u64)
+        ^ (rev as u64)
+        ^ ((rev >> 64) as u64)
+        ^ scmp
+        ^ x86
+}
+
 fn main() {
     let r1 = test_vec_and_utf8();
     let r2 = test_collections();
@@ -285,8 +440,9 @@ fn main() {
     let r5 = test_file_io();
     let r6 = test_wave1_abi_fp_u128();
     let r7 = test_wave6_upcast_narrow_trunc();
+    let r8 = test_v032_regressions();
     println!(
-        "STD_SUITE_OK v={} c={} i128={} dyn={} thr={} log={} io={} w1={} w6={}",
-        r1, r2, r3, r4a, r4b, r4c, r5, r6, r7
+        "STD_SUITE_OK v={} c={} i128={} dyn={} thr={} log={} io={} w1={} w6={} v032={}",
+        r1, r2, r3, r4a, r4b, r4c, r5, r6, r7, r8
     );
 }

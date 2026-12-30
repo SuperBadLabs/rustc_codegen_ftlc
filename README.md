@@ -6,7 +6,8 @@
 
 It bridges the classic gap between **Cranelift** (fast compiles, slow optimized code) and **LLVM** (fast code, heavy compile CPU):
 
-- **Runtime Performance (`v0.3.1`):** **`83.7%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.19×` gap; **all-7 geomean `74.8%`**) — **`90.1%` on `ripgrep`** (`0.97×` on `dir_walk_321`!), **`86.7%` on `tokio`/`axum`** (`1.07×` on `async_plain`), **`84.7%` on `ruff`** (`1.07×` on `ruff format`), **`84.0%` on `wasmi`** (`1.02×` on `sieve`, `5.27×` vs Clif), **`81.2%` on `fd`** (25-run stabilized), **`76.3%` on `simd/codecs`** (`1.04×` on `simd-json`, `1.12×` on `lz4_flex`), and **`37.9%` on `resvg`/`image`** (`png` **`45.66 ms`**, `−11.3%` faster than `v0.3.0` via AVX2 `rotate_counted_loops`!) — **`4.02×` geomean faster than Cranelift `-O3`** (up to **`95.83×`** faster on `ripgrep -ic` Teddy!).
+- **Top-1,000 `crates.io` Compatibility (`v0.3.2`):** **`961 / 962` (`99.9%`)** Linux `x86_64`-compatible Top-1,000 crates build cleanly at `-O3 -C target-cpu=x86-64-v3 -C panic=abort` (**`100 / 100`** Top 100, **`249 / 249`** Top 250, **`493 / 494`** Top 500, **`83 / 83`** `proc-macro` crates, **`0` regressions** vs `v0.3.1`), and **`170 / 170` (`100.0%`)** of runnable Top-200 unit-test suites pass (**`3,875` individual `#[test]` cases**, **`0` runtime failures**, **`0` crashes/signals**).
+- **Runtime Performance (`v0.3.1` baseline, maintained in `v0.3.2`):** **`83.7%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.19×` gap; **all-7 geomean `74.8%`**) — **`90.1%` on `ripgrep`** (`0.97×` on `dir_walk_321`!), **`86.7%` on `tokio`/`axum`** (`1.07×` on `async_plain`), **`84.7%` on `ruff`** (`1.07×` on `ruff format`), **`84.0%` on `wasmi`** (`1.02×` on `sieve`, `5.27×` vs Clif), **`81.2%` on `fd`** (25-run stabilized), **`76.3%` on `simd/codecs`** (`1.04×` on `simd-json`, `1.12×` on `lz4_flex`), and **`37.9%` on `resvg`/`image`** (`png` **`45.66 ms`**, `−11.3%` faster than `v0.3.0` via AVX2 `rotate_counted_loops`!) — **`4.02×` geomean faster than Cranelift `-O3`** (up to **`95.83×`** faster on `ripgrep -ic` Teddy!).
 - **Compile Speed:** **`1.85×` geomean less cold build CPU** than LLVM 23 `-O3` (up to **`2.85×`** less on `ripgrep`, **`2.59×`** less on `resvg`/`image`, **`2.36×`** less on `wasmi`, and **`0.31 s`** incremental rebuilds on the 253-crate `ruff` monorepo — faster than both LLVM and Cranelift).
 - **Correctness:** **`0 DIFF`** bit-for-bit output parity against LLVM 23 `-O3` across all 7 domains (including pixel-exact SVG/PNG/JPEG where Cranelift aborts with `SIGABRT`), **`2,049 / 2,049` (`100%`)** debug upstream unit & integration tests passing (`ripgrep` 1,366 + `ruff` 384 + `fd` 299), **`0` stray `%zmm`/`vmovdqu64`** outside `blake3`'s upstream AVX-512 `.S`, and verified `#[used]`/`#[link_section]`/`SHF_GNU_RETAIN`, `cdylib` (`dlopen`), `proc-macro`, and opt-in `FTLC_CGU_JOBS=N` fork-isolated compilation.
 - **Self-Contained Backend:** `libftlc_backend.so` (`4.0 MB`, `0 DT_NEEDED`, `0 %fs:`) is built by FTLC itself from a minimal object-mode patch on upstream `ftlc 0.5.5`.
@@ -28,6 +29,12 @@ Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.1
 | **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.4s` vs **`85.2s`** vs `83.2s` | **`1.20×` less** (`0.80s` incr) | `2.53` / **`4.38`** (`−31%` vs Clif) / `6.34 MB` | **`81.2%`** (`1.23×`, 25-run warmed) | **`1.47×` faster** | `0 DIFF` • `299/299` debug tests |
 | **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.2s` vs **`11.9s`** vs `11.9s` | **`1.44×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`76.3%`** (`1.31×` vs LLVM) | **`2.45×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
 | **`resvg + tiny-skia + image`** (72 crates) | `79.7s` vs **`30.7s`** vs `26.6s` | **`2.59×` less** | `2.84` / **`5.27`** (`−46%` vs Clif) / `9.79 MB` | **`37.9%`** (`36.1% → 37.9%`, `2.64×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+
+> **What Changed in `v0.3.2` (Top-1,000 `crates.io` Fix Sprint: `90.0% → 99.9%` Build · `82.7% → 100.0%` Tests):**
+> - **SysV AMD64 Stack `ByVal` ABI (`apply_backend_patch.py` Patch #19, `ftlc_backend_capi.{h,cpp}`, `abi.rs`, `mir_lower.rs`):** Fixed `PassMode::Indirect { mode: IndirectMode::OnStack }` for `>16`-byte `extern "C"` structs (bit 2 in `restrict_params` + per-mask indirect sentinel `Function*`s avoiding `Inst::imm`/`Inst::callee` union aliasing), eliminating **all `8` `proc-macro` `SIGSEGV`s** (`83/83` = **`100.0%`** `proc-macro` compatibility) and unlocking full LLVM↔FTLC `ByVal` cross-boundary interop.
+> - **Complete `i128`/`u128` ABI, Tag, `SwitchInt`, `saturating_*`, & Constant-Folding Fixes:** Fixed `PassMode::Pair` containing `i128` (`WidePair` 3/4-register SysV expansion), 128-bit `Direct`/`Niche` enum tags, 128-bit `SwitchInt`, `i128::bitreverse`, `i128`/`u128` `saturating_add`/`saturating_sub`, `ftlc_emit_const` sign-extension invariant (`I8`/`I16`/`I32`), and upstream FTLC `0.5.5` narrow `I32` signed constant folding for `Op::Sar`/`SDiv`/`SRem` (Patch #20, fixing `f32::total_cmp` on negative sNaN/qNaN at `-O3`).
+> - **Missing x86 Intrinsics, `f16`, & InlineAsm (`intrinsics_ext.rs`, `mir_lower.rs`, `abi.rs`):** Added `vzeroupper` (no-op), `pavg.{b,w}`, `{subborrow,addcarry}.{32,64}`, SHA-NI (`sha256*`, `sha1*`), AVX2 variable shifts (`{psrlv,psllv,psrav}`), `rdtsc`/`rdtscp`, `crc32`, BMI1/BMI2 (`pdep`/`pext`/`bzhi`/`bextr` via `Op::GOp`), AES-NI (`aesenc*`/`aesdec*`/`aesimc`/`aeskeygenassist`), F16C (`vcvtph2ps`/`vcvtps2ph`), `f16` ABI mapping, `0`-`%zmm` decompositions for `pternlog.{d,q}`, `permvar.{di,si,df,sf}`, `pshuf.b.512`, and `pclmulqdq.512`, `fn_const_int` local constant propagation (fixing `crc32fast` `IMM8`), and `cmov`/`div` `InlineAsm`.
+> - **Verified Top-1,000 Sweep:** **`961 / 962` (`99.9%`)** Stage-1 `-O3` builds (`+95` fixed, **`0` regressions**, only `#380 zip-9.10.1` remaining due to `lzma-rust2`'s 40-line `asm!` loop) and **`170 / 170` (`100.0%`)** Stage-2 Top-200 unit tests (**`3,875` individual `#[test]` cases**, `+31` crates / `+2,015` tests, **`0` runtime failures**, **`0` regressions**).
 
 > **What Changed in `v0.3.1`:**
 > - **Debug `Operand::RuntimeChecks` Fix (`mir_lower.rs`):** Replaced hardcoded `0` with `checks.value(self.tcx.sess)` in both `eval_const_int_operand` and `lower_operand`, fixing debug-mode `ripgrep`'s `<u32>::overflowing_pow` link error. All 3 upstream debug test suites pass **`2,049 / 2,049` (`0` failed)**.
@@ -90,7 +97,7 @@ git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.3.1)
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.3.2)
 cargo +nightly build --release --workspace
 ```
 
@@ -128,7 +135,7 @@ bash scripts/run_ruff_fd_shootout.sh
 
 ---
 
-## Current Limitations & Roadmap (`v0.3.1`)
+## Current Limitations & Roadmap (`v0.3.2`)
 
 - **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with `-C panic=abort` (handled automatically by `cargo ftlc`). Note: doctests require `panic=unwind` and are skipped when testing with `--lib --tests`.
 - **Single-Threaded Default per `rustc` Process (`FTLC_CGU_JOBS` Opt-In):** The self-hosted `0 %fs:` `libftlc_backend.so` keeps `Ftl::set_jobs(1)` and `ftlc_sys::Module` `!Send + !Sync`. Opt-in `fork()`-isolated multi-CGU compilation is available via `FTLC_CGU_JOBS=N` (default `1`, since Cargo already parallelizes across crates via separate `rustc` processes).

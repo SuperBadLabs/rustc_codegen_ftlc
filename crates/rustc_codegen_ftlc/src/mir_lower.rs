@@ -152,8 +152,8 @@ impl<'tcx> CodegenCx<'tcx> {
             self.ftlc.func_set_sret_size(f, lowered.sret_size);
         }
         for (idx, pa) in lowered.param_attrs.iter().enumerate() {
-            if pa.noalias || pa.deref_bytes > 0 || pa.nonnull {
-                self.ftlc.func_set_param_attrs(f, idx as i32, pa.noalias, pa.deref_bytes, pa.nonnull);
+            if pa.noalias || pa.deref_bytes > 0 || pa.nonnull || pa.on_stack {
+                self.ftlc.func_set_param_attrs(f, idx as i32, pa.noalias, pa.deref_bytes, pa.nonnull, pa.on_stack);
             }
         }
         if let InstanceKind::Item(def_id) = instance.def {
@@ -192,6 +192,11 @@ impl<'tcx> CodegenCx<'tcx> {
         let f = self
             .ftlc
             .add_func_extern(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, is_variadic);
+        for (idx, pa) in lowered.param_attrs.iter().enumerate() {
+            if pa.on_stack {
+                self.ftlc.func_set_param_attrs(f, idx as i32, false, 0, false, true);
+            }
+        }
         self.apply_fn_attrs(instance, f, false);
         self.fn_map.insert(instance, f);
         self.fn_by_name.insert(sym, f);
@@ -233,6 +238,7 @@ impl<'tcx> CodegenCx<'tcx> {
             bb_const_simd: HashMap::new(),
             bb_splat_scalar: HashMap::new(),
             bb_fn_ptr: HashMap::new(),
+            fn_const_int: HashMap::new(),
             cur_bb_stmts: std::ptr::null(),
             cur_bb_stmts_len: 0,
             cur_bb_stmt_idx: 0,
@@ -360,6 +366,7 @@ pub(crate) struct FnCx<'a, 'tcx> {
     pub(crate) bb_const_simd: HashMap<Local, Vec<u64>>,
     pub(crate) bb_splat_scalar: HashMap<Local, (*mut FtlcInst, FtlcTy)>,
     pub(crate) bb_fn_ptr: HashMap<Local, *mut FtlcFn>,
+    pub(crate) fn_const_int: HashMap<Local, u128>,
     pub(crate) cur_bb_stmts: *const mir::Statement<'tcx>,
     pub(crate) cur_bb_stmts_len: usize,
     pub(crate) cur_bb_stmt_idx: usize,
@@ -372,6 +379,18 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             self.cx.typing_env(),
             ty::EarlyBinder::bind(self.cx.tcx, value),
         )
+    }
+
+    pub(crate) fn eval_const_int(&self, op: &Operand<'tcx>) -> Option<u128> {
+        if let Some(v) = self.cx.eval_const_int_operand(self.instance, op) {
+            return Some(v);
+        }
+        if let Operand::Copy(p) | Operand::Move(p) = op {
+            if p.projection.is_empty() {
+                return self.fn_const_int.get(&p.local).copied();
+            }
+        }
+        None
     }
 
     pub(crate) fn emit_const(&self, ty: FtlcTy, val: i64) -> *mut FtlcInst {
@@ -642,6 +661,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
         }
         let mut call_const_simd: Vec<Option<Vec<u64>>> = vec![None; self.mir.local_decls.len()];
+        self.fn_const_int = fn_const_int.clone();
         for (l, arg_op) in splat_calls {
             if addr_taken[l] || non_splat_call[l] {
                 continue;
@@ -860,12 +880,61 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     self.store_pair_to_ptr(p, layout, a, ta, b, tb);
                 }
             }
+            ArgAbiKind::WidePair { a_is_128, ta, b_is_128, tb, b_offset } => {
+                let align = layout.align.bytes().max(1) as u32;
+                if a_is_128 {
+                    let lo = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
+                    *param_idx += 1;
+                    let hi = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
+                    *param_idx += 1;
+                    if let Some(p) = slot {
+                        self.emit_store(FtlcTy::I64, p, lo, align.min(8));
+                        self.emit_store(FtlcTy::I64, self.emit_ptr_add(p, 8), hi, align.min(8));
+                    }
+                } else {
+                    let a = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, ta as u8, *param_idx) };
+                    *param_idx += 1;
+                    if let Some(p) = slot {
+                        self.emit_store(ta, p, a, ty_byte_size(ta).min(align));
+                    }
+                }
+                if b_is_128 {
+                    let lo = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
+                    *param_idx += 1;
+                    let hi = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
+                    *param_idx += 1;
+                    if let Some(p) = slot {
+                        let pb = self.emit_ptr_add(p, b_offset as i64);
+                        self.emit_store(FtlcTy::I64, pb, lo, align.min(8));
+                        self.emit_store(FtlcTy::I64, self.emit_ptr_add(pb, 8), hi, align.min(8));
+                    }
+                } else {
+                    let b = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, tb as u8, *param_idx) };
+                    *param_idx += 1;
+                    if let Some(p) = slot {
+                        let pb = self.emit_ptr_add(p, b_offset as i64);
+                        self.emit_store(tb, pb, b, ty_byte_size(tb).min(align));
+                    }
+                }
+            }
             ArgAbiKind::Indirect { size, align } => {
                 let src = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
                 *param_idx += 1;
                 if let Some(dst) = slot {
                     if size > 0 {
                         self.emit_memcopy(dst, src, size as i64, align);
+                    }
+                }
+            }
+            ArgAbiKind::ByVal { size, align, qwords } => {
+                for q in 0..qwords {
+                    let arg = unsafe { (self.api.emit_arg)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, *param_idx) };
+                    *param_idx += 1;
+                    if let Some(dst) = slot {
+                        let off = (q as u64) * 8;
+                        let chunk = (size - off).min(8);
+                        let p = self.emit_ptr_add(dst, off as i64);
+                        self.store_int_bytes(p, arg, FtlcTy::I64, chunk, align.min(chunk as u32));
                     }
                 }
             }
@@ -952,11 +1021,15 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         tb: FtlcTy,
     ) {
         let align = layout.align.bytes().max(1) as u32;
-        if let BackendRepr::ScalarPair { b_offset, .. } = layout.backend_repr {
-            self.emit_store(ta, ptr, a, align);
-            let ptr_b = self.emit_ptr_add(ptr, b_offset.bytes() as i64);
-            self.emit_store(tb, ptr_b, b, ty_byte_size(tb).min(align));
-        } else {
+        if let BackendRepr::ScalarPair { a: sa, b: sb, b_offset } = layout.backend_repr {
+            if abi::is_register_scalar_pair(sa, sb) {
+                self.emit_store(ta, ptr, a, align);
+                let ptr_b = self.emit_ptr_add(ptr, b_offset.bytes() as i64);
+                self.emit_store(tb, ptr_b, b, ty_byte_size(tb).min(align));
+                return;
+            }
+        }
+        {
             let sz = layout.size.bytes();
             let first = sz.min(8);
             if abi::is_float_ty(ta) {
@@ -1001,14 +1074,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     ) -> (*mut FtlcInst, *mut FtlcInst) {
         let align = layout.align.bytes().max(1) as u32;
         if let BackendRepr::ScalarPair { a: sa, b: sb, b_offset } = layout.backend_repr {
-            let ta = abi::scalar_to_ftlc_ty(sa);
-            let tb = abi::scalar_to_ftlc_ty(sb);
-            let a = self.emit_load(ta, ta, abi::scalar_is_signed(sa), ptr, align);
-            let pb = self.emit_ptr_add(ptr, b_offset.bytes() as i64);
-            let b = self.emit_load(tb, tb, abi::scalar_is_signed(sb), pb, ty_byte_size(tb).min(align));
-            let a_c = self.coerce_abi_scalar(a, ta, want_ta);
-            let b_c = self.coerce_abi_scalar(b, tb, want_tb);
-            return (a_c, b_c);
+            if abi::is_register_scalar_pair(sa, sb) {
+                let ta = abi::scalar_to_ftlc_ty(sa);
+                let tb = abi::scalar_to_ftlc_ty(sb);
+                let a = self.emit_load(ta, ta, abi::scalar_is_signed(sa), ptr, align);
+                let pb = self.emit_ptr_add(ptr, b_offset.bytes() as i64);
+                let b = self.emit_load(tb, tb, abi::scalar_is_signed(sb), pb, ty_byte_size(tb).min(align));
+                let a_c = self.coerce_abi_scalar(a, ta, want_ta);
+                let b_c = self.coerce_abi_scalar(b, tb, want_tb);
+                return (a_c, b_c);
+            }
         }
         let sz = layout.size.bytes();
         let a = if abi::is_float_ty(want_ta) {
@@ -1064,7 +1139,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub(crate) fn load_pair_from_ptr(&self, ptr: *mut FtlcInst, layout: TyAndLayout<'tcx>) -> (*mut FtlcInst, FtlcTy, *mut FtlcInst, FtlcTy) {
         let align = layout.align.bytes().max(1) as u32;
         let (sa, sb, off_b) = match layout.backend_repr {
-            BackendRepr::ScalarPair { a, b, b_offset } => (a, b, b_offset.bytes() as i64),
+            BackendRepr::ScalarPair { a, b, b_offset } if abi::is_register_scalar_pair(a, b) => (a, b, b_offset.bytes() as i64),
             _ => {
                 let sz = layout.size.bytes();
                 let (a, ta) = self.load_int_bytes(ptr, sz.min(8), align);
@@ -1111,7 +1186,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     Val::ByRef(ptr)
                 }
             }
-            BackendRepr::ScalarPair { .. } => {
+            BackendRepr::ScalarPair { a, b, .. } if abi::is_register_scalar_pair(a, b) => {
                 let (a, ta, b, tb) = self.load_pair_from_ptr(ptr, layout);
                 Val::Pair(a, ta, b, tb)
             }
@@ -1456,7 +1531,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             MirScalar::Int(si) => {
                 let bits = si.to_bits(si.size());
                 match ty {
-                    FtlcTy::F32 => self.emit_fconst(FtlcTy::F32, f32::from_bits(bits as u32) as f64),
+                    FtlcTy::F32 => {
+                        let u = bits as u32;
+                        // Preserve exact signaling/payload NaN bits (cvtss2sd via `as f64` quiets sNaNs).
+                        if (u & 0x7f80_0000) == 0x7f80_0000 && (u & 0x007f_ffff) != 0 {
+                            let raw = self.emit_const(FtlcTy::I32, (u as i32) as i64);
+                            self.emit_unop(UnOp::Bitcast, FtlcTy::F32, raw)
+                        } else {
+                            self.emit_fconst(FtlcTy::F32, f32::from_bits(u) as f64)
+                        }
+                    }
                     FtlcTy::F64 => self.emit_fconst(FtlcTy::F64, f64::from_bits(bits as u64)),
                     _ => self.emit_const(ty, bits as i64),
                 }
@@ -1661,8 +1745,35 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             Variants::Empty | Variants::Single { .. } => {}
             Variants::Multiple { tag, tag_encoding, tag_field, .. } => {
                 let tag_off = dst.layout.fields.offset(tag_field.as_usize()).bytes() as i64;
-                let tag_ty = abi::scalar_to_ftlc_ty(*tag);
                 let tag_ptr = self.emit_ptr_add(dst.ptr, tag_off);
+                if abi::scalar_is_i128(*tag) {
+                    let val: Option<u128> = match tag_encoding {
+                        TagEncoding::Direct => Some(
+                            dst.layout
+                                .ty
+                                .discriminant_for_variant(self.cx.tcx, variant_idx)
+                                .map(|d| d.val)
+                                .unwrap_or(variant_idx.as_u32() as u128),
+                        ),
+                        TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                            if variant_idx != *untagged_variant {
+                                let relative = variant_idx.as_u32() - niche_variants.start.as_u32();
+                                Some(niche_start.wrapping_add(relative as u128))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(v) = val {
+                        let align = dst.layout.align.bytes().max(1).min(8) as u32;
+                        let lo = self.emit_const(FtlcTy::I64, (v as u64) as i64);
+                        let hi = self.emit_const(FtlcTy::I64, ((v >> 64) as u64) as i64);
+                        self.emit_store(FtlcTy::I64, tag_ptr, lo, align);
+                        self.emit_store(FtlcTy::I64, self.emit_ptr_add(tag_ptr, 8), hi, align);
+                    }
+                    return;
+                }
+                let tag_ty = abi::scalar_to_ftlc_ty(*tag);
                 match tag_encoding {
                     TagEncoding::Direct => {
                         let discr = dst
@@ -1947,9 +2058,99 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             Variants::Multiple { tag, tag_encoding, tag_field, .. } => {
                 let tag_off = src.layout.fields.offset(tag_field.as_usize()).bytes() as i64;
-                let tag_ty = abi::scalar_to_ftlc_ty(*tag);
                 let tag_signed = abi::scalar_is_signed(*tag);
                 let tag_ptr = self.emit_ptr_add(src.ptr, tag_off);
+                if abi::scalar_is_i128(*tag) {
+                    let align = src.layout.align.bytes().max(1).min(8) as u32;
+                    let raw_lo = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, tag_ptr, align);
+                    let raw_hi = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(tag_ptr, 8), align);
+                    match tag_encoding {
+                        TagEncoding::Direct => {
+                            if abi::layout_is_i128(dst_layout) {
+                                return Val::Pair(raw_lo, FtlcTy::I64, raw_hi, FtlcTy::I64);
+                            }
+                            let v = self.coerce_int(raw_lo, FtlcTy::I64, dst_ty, tag_signed);
+                            return Val::Scalar(v, dst_ty);
+                        }
+                        TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                            let ncount = (niche_variants.last.as_u32() - niche_variants.start.as_u32()) as u128;
+                            let untagged_d = src
+                                .layout
+                                .ty
+                                .discriminant_for_variant(self.cx.tcx, *untagged_variant)
+                                .map(|d| d.val)
+                                .unwrap_or(untagged_variant.as_u32() as u128);
+                            let ns_lo = self.emit_const(FtlcTy::I64, (*niche_start as u64) as i64);
+                            let ns_hi = self.emit_const(FtlcTy::I64, ((*niche_start >> 64) as u64) as i64);
+                            if ncount == 0 {
+                                let nd = src
+                                    .layout
+                                    .ty
+                                    .discriminant_for_variant(self.cx.tcx, niche_variants.start)
+                                    .map(|d| d.val)
+                                    .unwrap_or(niche_variants.start.as_u32() as u128);
+                                let eq_lo = self.emit_binop(BinOp::Eq, FtlcTy::I32, raw_lo, ns_lo);
+                                let eq_hi = self.emit_binop(BinOp::Eq, FtlcTy::I32, raw_hi, ns_hi);
+                                let is_niche = self.emit_binop(BinOp::And, FtlcTy::I32, eq_lo, eq_hi);
+                                if abi::layout_is_i128(dst_layout) {
+                                    let sel_lo = unsafe {
+                                        (self.api.emit_select)(
+                                            self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_niche,
+                                            self.emit_const(FtlcTy::I64, (nd as u64) as i64),
+                                            self.emit_const(FtlcTy::I64, (untagged_d as u64) as i64),
+                                        )
+                                    };
+                                    let sel_hi = unsafe {
+                                        (self.api.emit_select)(
+                                            self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_niche,
+                                            self.emit_const(FtlcTy::I64, ((nd >> 64) as u64) as i64),
+                                            self.emit_const(FtlcTy::I64, ((untagged_d >> 64) as u64) as i64),
+                                        )
+                                    };
+                                    return Val::Pair(sel_lo, FtlcTy::I64, sel_hi, FtlcTy::I64);
+                                }
+                                let nv = self.emit_const(dst_ty, nd as i64);
+                                let uv = self.emit_const(dst_ty, untagged_d as i64);
+                                let sel = unsafe {
+                                    (self.api.emit_select)(self.ftlc_fn, self.cur_bb, dst_ty as u8, is_niche, nv, uv)
+                                };
+                                return Val::Scalar(sel, dst_ty);
+                            }
+                            let borrow32 = self.emit_binop(BinOp::Ult, FtlcTy::I32, raw_lo, ns_lo);
+                            let borrow = self.coerce_int(borrow32, FtlcTy::I32, FtlcTy::I64, false);
+                            let rel_lo = self.emit_binop(BinOp::Sub, FtlcTy::I64, raw_lo, ns_lo);
+                            let rel_hi = self.emit_binop(
+                                BinOp::Sub,
+                                FtlcTy::I64,
+                                self.emit_binop(BinOp::Sub, FtlcTy::I64, raw_hi, ns_hi),
+                                borrow,
+                            );
+                            let nc_lo = self.emit_const(FtlcTy::I64, (ncount as u64) as i64);
+                            let nc_hi_val = (ncount >> 64) as u64;
+                            let is_niche = if nc_hi_val == 0 {
+                                let hi_zero = self.emit_binop(BinOp::Eq, FtlcTy::I32, rel_hi, self.emit_const(FtlcTy::I64, 0));
+                                let lo_ok = self.emit_binop(BinOp::Ule, FtlcTy::I32, rel_lo, nc_lo);
+                                self.emit_binop(BinOp::And, FtlcTy::I32, hi_zero, lo_ok)
+                            } else {
+                                let nc_hi = self.emit_const(FtlcTy::I64, nc_hi_val as i64);
+                                let hi_lt = self.emit_binop(BinOp::Ult, FtlcTy::I32, rel_hi, nc_hi);
+                                let hi_eq = self.emit_binop(BinOp::Eq, FtlcTy::I32, rel_hi, nc_hi);
+                                let lo_ok = self.emit_binop(BinOp::Ule, FtlcTy::I32, rel_lo, nc_lo);
+                                let eq_ok = self.emit_binop(BinOp::And, FtlcTy::I32, hi_eq, lo_ok);
+                                self.emit_binop(BinOp::Or, FtlcTy::I32, hi_lt, eq_ok)
+                            };
+                            let base_v = self.emit_const(FtlcTy::I64, niche_variants.start.as_u32() as i64);
+                            let niche_idx = self.emit_binop(BinOp::Add, FtlcTy::I64, rel_lo, base_v);
+                            let untagged_v = self.emit_const(FtlcTy::I64, untagged_d as i64);
+                            let sel64 = unsafe {
+                                (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_niche, niche_idx, untagged_v)
+                            };
+                            let sel = self.coerce_int(sel64, FtlcTy::I64, dst_ty, false);
+                            return Val::Scalar(sel, dst_ty);
+                        }
+                    }
+                }
+                let tag_ty = abi::scalar_to_ftlc_ty(*tag);
                 let raw_tag = self.emit_load(tag_ty, tag_ty, tag_signed, tag_ptr, ty_byte_size(tag_ty));
                 match tag_encoding {
                     TagEncoding::Direct => {
@@ -2436,10 +2637,26 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     return;
                 }
                 let (v, l) = self.lower_operand(discr);
-                let (vi, vt) = self.val_as_scalar(v, l);
                 let otherwise_mir = targets.otherwise();
                 let otherwise = self.bb_map[otherwise_mir.as_usize()];
                 let pairs: Vec<(u128, BasicBlock)> = targets.iter().collect();
+                if abi::layout_is_i128(l) {
+                    let (dlo, dhi) = self.val_as_i128(v, l);
+                    for (val, tgt) in pairs {
+                        let tbb = self.bb_map[tgt.as_usize()];
+                        let c_lo = self.emit_const(FtlcTy::I64, (val as u64) as i64);
+                        let c_hi = self.emit_const(FtlcTy::I64, ((val >> 64) as u64) as i64);
+                        let eq_lo = self.emit_binop(BinOp::Eq, FtlcTy::I32, dlo, c_lo);
+                        let eq_hi = self.emit_binop(BinOp::Eq, FtlcTy::I32, dhi, c_hi);
+                        let eq = self.emit_binop(BinOp::And, FtlcTy::I32, eq_lo, eq_hi);
+                        let next_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                        unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, eq, tbb, next_bb) };
+                        self.cur_bb = next_bb;
+                    }
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, otherwise) };
+                    return;
+                }
+                let (vi, vt) = self.val_as_scalar(v, l);
                 let otherwise_is_unreachable = {
                     let ob = &self.mir.basic_blocks[otherwise_mir];
                     ob.statements.is_empty() && matches!(ob.terminator.kind, TerminatorKind::Unreachable)
@@ -3112,20 +3329,138 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                 | mir::InlineAsmOperand::InOut { out_place: Some(_), .. }
                         )
                     });
-                    if has_real_out {
+                    if trimmed.contains("cmovnz") || trimmed.contains("cmovz") {
+                        let is_nz = trimmed.contains("cmovnz");
+                        if trimmed.starts_with("test ") && operands.len() == 3 {
+                            if let (
+                                mir::InlineAsmOperand::In { value: cond_op, .. },
+                                mir::InlineAsmOperand::InOut { in_value: dst_in, out_place: Some(dst_out), .. },
+                                mir::InlineAsmOperand::In { value: src_op, .. },
+                            ) = (&operands[0], &operands[1], &operands[2]) {
+                                let (cv, cl) = self.lower_operand(cond_op);
+                                let (ci, ct) = self.val_as_scalar(cv, cl);
+                                let c32 = self.coerce_int(ci, ct, FtlcTy::I32, false);
+                                let cond = self.emit_binop(if is_nz { BinOp::Ne } else { BinOp::Eq }, FtlcTy::I32, c32, self.emit_const(FtlcTy::I32, 0));
+                                let (dv, dl) = self.lower_operand(dst_in);
+                                let (di, dt) = self.val_as_scalar(dv, dl);
+                                let (sv, sl) = self.lower_operand(src_op);
+                                let (si, st) = self.val_as_scalar(sv, sl);
+                                let sc = self.coerce_int(si, st, dt, false);
+                                let res = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, dt as u8, cond, sc, di) };
+                                let d = self.lower_place(*dst_out);
+                                self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, dt));
+                            } else {
+                                panic!("unsupported test+cmov InlineAsm operands: `{trimmed}`");
+                            }
+                        } else if trimmed.starts_with("xor ") && operands.len() == 4 {
+                            if let (
+                                mir::InlineAsmOperand::InOut { in_value: lhs_op, .. },
+                                mir::InlineAsmOperand::In { value: rhs_op, .. },
+                                mir::InlineAsmOperand::InOut { in_value: tmp_in, out_place: Some(tmp_out), .. },
+                                mir::InlineAsmOperand::In { value: cond_op, .. },
+                            ) = (&operands[0], &operands[1], &operands[2], &operands[3]) {
+                                let (lv, ll) = self.lower_operand(lhs_op);
+                                let (li, lt) = self.val_as_scalar(lv, ll);
+                                let (rv, rl) = self.lower_operand(rhs_op);
+                                let (ri, rt) = self.val_as_scalar(rv, rl);
+                                let rc = self.coerce_int(ri, rt, lt, false);
+                                let cond = self.emit_binop(if is_nz { BinOp::Ne } else { BinOp::Eq }, FtlcTy::I32, li, rc);
+                                let (tv, tl) = self.lower_operand(tmp_in);
+                                let (ti, tt) = self.val_as_scalar(tv, tl);
+                                let (cv, cl) = self.lower_operand(cond_op);
+                                let (ci, ct) = self.val_as_scalar(cv, cl);
+                                let cc = self.coerce_int(ci, ct, tt, false);
+                                let res = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, tt as u8, cond, cc, ti) };
+                                let d = self.lower_place(*tmp_out);
+                                self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, tt));
+                            } else {
+                                panic!("unsupported xor+cmov InlineAsm operands: `{trimmed}`");
+                            }
+                        } else {
+                            panic!("unsupported InlineAsm with output operand in FTLC backend: `{trimmed}`");
+                        }
+                    } else if trimmed.starts_with("div ") || trimmed == "div" {
+                        let mut div_val: Option<(*mut FtlcInst, FtlcTy)> = None;
+                        let mut hi_val: Option<(*mut FtlcInst, FtlcTy)> = None;
+                        let mut lo_val: Option<(*mut FtlcInst, FtlcTy)> = None;
+                        let mut out_dx: Option<Place<'tcx>> = None;
+                        let mut out_ax: Option<Place<'tcx>> = None;
+                        for op in operands.iter() {
+                            match op {
+                                mir::InlineAsmOperand::In { value, .. } => {
+                                    let (v, l) = self.lower_operand(value);
+                                    div_val = Some(self.val_as_scalar(v, l));
+                                }
+                                mir::InlineAsmOperand::InOut { reg, in_value, out_place, .. } => {
+                                    let r = format!("{reg:?}").to_ascii_lowercase();
+                                    let (v, l) = self.lower_operand(in_value);
+                                    let sv = self.val_as_scalar(v, l);
+                                    if r.contains("dx") {
+                                        hi_val = Some(sv);
+                                        out_dx = *out_place;
+                                    } else if r.contains("ax") {
+                                        lo_val = Some(sv);
+                                        out_ax = *out_place;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some((dv, dt)), Some((hv, ht)), Some((lv, lt))) = (div_val, hi_val, lo_val) {
+                            let is_32 = trimmed.contains(":e") || ty_byte_size(dt) <= 4;
+                            let (q, r, wt) = if is_32 {
+                                let d64 = self.coerce_int(dv, dt, FtlcTy::I64, false);
+                                let h64 = self.coerce_int(hv, ht, FtlcTy::I64, false);
+                                let l64 = self.coerce_int(lv, lt, FtlcTy::I64, false);
+                                let num = self.emit_binop(BinOp::Or, FtlcTy::I64, self.emit_binop(BinOp::Shl, FtlcTy::I64, h64, self.emit_const(FtlcTy::I64, 32)), l64);
+                                let q64 = self.emit_binop(BinOp::UDiv, FtlcTy::I64, num, d64);
+                                let r64 = self.emit_binop(BinOp::URem, FtlcTy::I64, num, d64);
+                                (self.coerce_int(q64, FtlcTy::I64, FtlcTy::I32, false), self.coerce_int(r64, FtlcTy::I64, FtlcTy::I32, false), FtlcTy::I32)
+                            } else {
+                                let d64 = self.coerce_int(dv, dt, FtlcTy::I64, false);
+                                let h64 = self.coerce_int(hv, ht, FtlcTy::I64, false);
+                                let l64 = self.coerce_int(lv, lt, FtlcTy::I64, false);
+                                let c0 = self.emit_const(FtlcTy::I64, 0);
+                                let udiv = self.cx.get_or_declare_extern_c(
+                                    "__udivti3",
+                                    FtlcTy::I64,
+                                    &[FtlcTy::I64, FtlcTy::I64, FtlcTy::I64, FtlcTy::I64],
+                                );
+                                let q64 = unsafe {
+                                    (self.api.emit_call)(self.ftlc_fn, self.cur_bb, udiv, FtlcTy::I64 as u8, [l64, h64, d64, c0].as_ptr(), 4)
+                                };
+                                let prod = self.emit_binop(BinOp::Mul, FtlcTy::I64, q64, d64);
+                                let r64 = self.emit_binop(BinOp::Sub, FtlcTy::I64, l64, prod);
+                                (q64, r64, FtlcTy::I64)
+                            };
+                            if let Some(pl) = out_ax {
+                                let d = self.lower_place(pl);
+                                let ot = abi::layout_scalar_ty(d.layout).unwrap_or(wt);
+                                self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(self.coerce_int(q, wt, ot, false), ot));
+                            }
+                            if let Some(pl) = out_dx {
+                                let d = self.lower_place(pl);
+                                let ot = abi::layout_scalar_ty(d.layout).unwrap_or(wt);
+                                self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(self.coerce_int(r, wt, ot, false), ot));
+                            }
+                        } else {
+                            panic!("unsupported div InlineAsm operands: `{trimmed}`");
+                        }
+                    } else if has_real_out {
                         panic!("unsupported InlineAsm with output operand in FTLC backend: `{trimmed}`");
-                    }
-                    unsafe {
-                        (self.api.emit_atomic)(
-                            self.ftlc_fn,
-                            self.cur_bb,
-                            ftlc_sys::AtomicOp::Fence as u8,
-                            0,
-                            FtlcTy::None as u8,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                        );
+                    } else {
+                        unsafe {
+                            (self.api.emit_atomic)(
+                                self.ftlc_fn,
+                                self.cur_bb,
+                                ftlc_sys::AtomicOp::Fence as u8,
+                                0,
+                                FtlcTy::None as u8,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            );
+                        }
                     }
                 }
                 if let Some(&t) = targets.first() {
@@ -3439,6 +3774,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             flat_args.push((loc_val, loc_layout));
         }
 
+        let mut indirect_stack_mask: u64 = 0;
         for ((av, al), kind) in flat_args.into_iter().zip(abi.args.iter()) {
             match kind {
                 ArgAbiKind::Ignore => {}
@@ -3470,9 +3806,46 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     }
                     _ => panic!("expected Pair arg for {:?}", al.ty),
                 },
+                ArgAbiKind::WidePair { a_is_128, ta, b_is_128, tb, b_offset } => {
+                    let src = self.val_as_ptr(av, al);
+                    let align = al.align.bytes().max(1) as u32;
+                    if *a_is_128 {
+                        let lo = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, src, align.min(8));
+                        let hi = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(src, 8), align.min(8));
+                        call_args.push(lo);
+                        call_args.push(hi);
+                    } else {
+                        let a = self.emit_load(*ta, *ta, false, src, ty_byte_size(*ta).min(align));
+                        call_args.push(a);
+                    }
+                    let pb = self.emit_ptr_add(src, *b_offset as i64);
+                    if *b_is_128 {
+                        let lo = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, pb, align.min(8));
+                        let hi = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(pb, 8), align.min(8));
+                        call_args.push(lo);
+                        call_args.push(hi);
+                    } else {
+                        let b = self.emit_load(*tb, *tb, false, pb, ty_byte_size(*tb).min(align));
+                        call_args.push(b);
+                    }
+                }
                 ArgAbiKind::Indirect { .. } => {
                     let p = self.val_as_ptr(av, al);
                     call_args.push(p);
+                }
+                ArgAbiKind::ByVal { size, align, qwords } => {
+                    let src = self.val_as_ptr(av, al);
+                    for q in 0..*qwords {
+                        let off = (q as u64) * 8;
+                        let chunk = (*size - off).min(8);
+                        let ptr_q = self.emit_ptr_add(src, off as i64);
+                        let (v, vt) = self.load_int_bytes(ptr_q, chunk, (*align).min(chunk as u32));
+                        let v64 = self.coerce_int(v, vt, FtlcTy::I64, false);
+                        if call_args.len() < 64 {
+                            indirect_stack_mask |= 1u64 << call_args.len();
+                        }
+                        call_args.push(v64);
+                    }
                 }
             }
         }
@@ -3495,7 +3868,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         } else {
             let fp = indirect_ptr.unwrap();
             unsafe {
-                (self.api.emit_call_indirect)(
+                (self.api.emit_call_indirect_stack)(
                     self.cx.ftlc.raw(),
                     self.ftlc_fn,
                     self.cur_bb,
@@ -3503,6 +3876,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     fp,
                     call_args.as_ptr(),
                     call_args.len(),
+                    indirect_stack_mask,
                 )
             }
         };
@@ -3765,11 +4139,76 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "saturating_add" | "saturating_sub" => {
                 let (av, al) = self.lower_operand(&args[0].node);
                 let (bv, bl) = self.lower_operand(&args[1].node);
+                let signed = ty_is_signed(al.ty);
+                let is_add = name == "saturating_add";
+                if abi::layout_is_i128(al) {
+                    let (alo, ahi) = self.val_as_i128(av, al);
+                    let (blo, bhi) = self.val_as_i128(bv, bl);
+                    let (rlo, rhi, ovf) = if is_add {
+                        let lo = self.emit_binop(BinOp::Add, FtlcTy::I64, alo, blo);
+                        let carry32 = self.emit_binop(BinOp::Ult, FtlcTy::I32, lo, alo);
+                        let carry = self.coerce_int(carry32, FtlcTy::I32, FtlcTy::I64, false);
+                        let hi1 = self.emit_binop(BinOp::Add, FtlcTy::I64, ahi, bhi);
+                        let hi = self.emit_binop(BinOp::Add, FtlcTy::I64, hi1, carry);
+                        let ovf = if !signed {
+                            let c1 = self.emit_binop(BinOp::Ult, FtlcTy::I32, hi1, ahi);
+                            let c2 = self.emit_binop(BinOp::Ult, FtlcTy::I32, hi, hi1);
+                            self.emit_binop(BinOp::Or, FtlcTy::I32, c1, c2)
+                        } else {
+                            let x1 = self.emit_binop(BinOp::Xor, FtlcTy::I64, hi, ahi);
+                            let x2 = self.emit_binop(BinOp::Xor, FtlcTy::I64, hi, bhi);
+                            let a = self.emit_binop(BinOp::And, FtlcTy::I64, x1, x2);
+                            self.emit_binop(BinOp::Slt, FtlcTy::I32, a, self.emit_const(FtlcTy::I64, 0))
+                        };
+                        (lo, hi, ovf)
+                    } else {
+                        let lo = self.emit_binop(BinOp::Sub, FtlcTy::I64, alo, blo);
+                        let borrow32 = self.emit_binop(BinOp::Ult, FtlcTy::I32, alo, blo);
+                        let borrow = self.coerce_int(borrow32, FtlcTy::I32, FtlcTy::I64, false);
+                        let hi1 = self.emit_binop(BinOp::Sub, FtlcTy::I64, ahi, bhi);
+                        let hi = self.emit_binop(BinOp::Sub, FtlcTy::I64, hi1, borrow);
+                        let ovf = if !signed {
+                            let b1 = self.emit_binop(BinOp::Ult, FtlcTy::I32, ahi, bhi);
+                            let b2 = self.emit_binop(BinOp::Ult, FtlcTy::I32, hi1, borrow);
+                            self.emit_binop(BinOp::Or, FtlcTy::I32, b1, b2)
+                        } else {
+                            let x1 = self.emit_binop(BinOp::Xor, FtlcTy::I64, ahi, bhi);
+                            let x2 = self.emit_binop(BinOp::Xor, FtlcTy::I64, ahi, hi);
+                            let a = self.emit_binop(BinOp::And, FtlcTy::I64, x1, x2);
+                            self.emit_binop(BinOp::Slt, FtlcTy::I32, a, self.emit_const(FtlcTy::I64, 0))
+                        };
+                        (lo, hi, ovf)
+                    };
+                    let (sat_lo, sat_hi) = if !signed {
+                        if is_add {
+                            (self.emit_const(FtlcTy::I64, -1), self.emit_const(FtlcTy::I64, -1))
+                        } else {
+                            (self.emit_const(FtlcTy::I64, 0), self.emit_const(FtlcTy::I64, 0))
+                        }
+                    } else {
+                        let is_neg = self.emit_binop(BinOp::Slt, FtlcTy::I32, ahi, self.emit_const(FtlcTy::I64, 0));
+                        let sl = unsafe {
+                            (self.api.emit_select)(
+                                self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_neg,
+                                self.emit_const(FtlcTy::I64, 0), self.emit_const(FtlcTy::I64, -1),
+                            )
+                        };
+                        let sh = unsafe {
+                            (self.api.emit_select)(
+                                self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_neg,
+                                self.emit_const(FtlcTy::I64, i64::MIN), self.emit_const(FtlcTy::I64, i64::MAX),
+                            )
+                        };
+                        (sl, sh)
+                    };
+                    let flo = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ovf, sat_lo, rlo) };
+                    let fhi = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ovf, sat_hi, rhi) };
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Pair(flo, FtlcTy::I64, fhi, FtlcTy::I64));
+                    return true;
+                }
                 let (ai, at) = self.val_as_scalar(av, al);
                 let (bi, bt) = self.val_as_scalar(bv, bl);
-                let signed = ty_is_signed(al.ty);
                 let bi_c = self.coerce_int(bi, bt, at, signed);
-                let is_add = name == "saturating_add";
                 let (bop, okind) = match (is_add, signed) {
                     (true, true) => (BinOp::Add, OvfKind::AddSigned),
                     (true, false) => (BinOp::Add, OvfKind::AddUnsigned),
@@ -4291,6 +4730,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             "bitreverse" => {
                 let (v, l) = self.lower_operand(&args[0].node);
+                if abi::layout_is_i128(l) {
+                    let (lo, hi) = self.val_as_i128(v, l);
+                    let rlo = self.emit_bitreverse_u64(hi);
+                    let rhi = self.emit_bitreverse_u64(lo);
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Pair(rlo, FtlcTy::I64, rhi, FtlcTy::I64));
+                    return true;
+                }
                 let (vi, vt) = self.val_as_scalar(v, l);
                 let bytes = ty_byte_size(vt);
                 let mut x = self.coerce_int(vi, vt, FtlcTy::I64, false);
@@ -4509,6 +4955,22 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             _ => false,
         }
+    }
+
+    fn emit_bitreverse_u64(&self, val: *mut FtlcInst) -> *mut FtlcInst {
+        let mut x = self.emit_unop(UnOp::Bswap, FtlcTy::I64, val);
+        for (m_hi, m_lo, sh) in [
+            (0xf0f0_f0f0_f0f0_f0f0u64 as i64, 0x0f0f_0f0f_0f0f_0f0fu64 as i64, 4i64),
+            (0xcccc_cccc_cccc_ccccu64 as i64, 0x3333_3333_3333_3333u64 as i64, 2i64),
+            (0xaaaa_aaaa_aaaa_aaaau64 as i64, 0x5555_5555_5555_5555u64 as i64, 1i64),
+        ] {
+            let a = self.emit_binop(BinOp::And, FtlcTy::I64, x, self.emit_const(FtlcTy::I64, m_hi));
+            let a = self.emit_binop(BinOp::Shr, FtlcTy::I64, a, self.emit_const(FtlcTy::I64, sh));
+            let b = self.emit_binop(BinOp::And, FtlcTy::I64, x, self.emit_const(FtlcTy::I64, m_lo));
+            let b = self.emit_binop(BinOp::Shl, FtlcTy::I64, b, self.emit_const(FtlcTy::I64, sh));
+            x = self.emit_binop(BinOp::Or, FtlcTy::I64, a, b);
+        }
+        x
     }
 
     fn lower_int_intr_binop(

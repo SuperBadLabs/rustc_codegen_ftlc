@@ -209,3 +209,158 @@ RS
     --quiet
 
 echo "ALL LINK_SECTION / USED / CDYLIB / PROC-MACRO TESTS PASSED (0 DIFF)!"
+
+echo "==> 4. extern \"C\" >16B ByVal struct cross-boundary ABI test"
+cat > "$TMP/byval_cdylib.rs" <<'RS'
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Big {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn ftlc_take_big(lead: u64, s: Big, trail: u64) -> u64 {
+    lead.wrapping_mul(3)
+        .wrapping_add(s.a.wrapping_mul(5))
+        .wrapping_add(s.b.wrapping_mul(7))
+        .wrapping_add(s.c.wrapping_mul(11))
+        .wrapping_add(s.d.wrapping_mul(13))
+        .wrapping_add(trail.wrapping_mul(17))
+}
+
+#[no_mangle]
+pub extern "C" fn ftlc_call_big(
+    cb: extern "C" fn(u64, Big, u64) -> u64,
+    lead: u64,
+    trail: u64,
+) -> u64 {
+    let s = Big {
+        a: lead.wrapping_add(1),
+        b: lead.wrapping_add(2),
+        c: trail.wrapping_add(3),
+        d: trail.wrapping_add(4),
+    };
+    cb(lead, s, trail)
+}
+
+#[no_mangle]
+pub extern "C" fn ftlc_take_many_and_big(
+    r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64,
+    s: Big,
+    r7: u64,
+) -> u64 {
+    r1.wrapping_add(r2.wrapping_mul(2))
+        .wrapping_add(r3.wrapping_mul(3))
+        .wrapping_add(r4.wrapping_mul(5))
+        .wrapping_add(r5.wrapping_mul(7))
+        .wrapping_add(r6.wrapping_mul(11))
+        .wrapping_add(s.a.wrapping_mul(13))
+        .wrapping_add(s.b.wrapping_mul(17))
+        .wrapping_add(s.c.wrapping_mul(19))
+        .wrapping_add(s.d.wrapping_mul(23))
+        .wrapping_add(r7.wrapping_mul(29))
+}
+
+#[no_mangle]
+pub extern "C" fn ftlc_call_many_and_big(
+    cb: extern "C" fn(u64, u64, u64, u64, u64, u64, Big, u64) -> u64,
+    base: u64,
+) -> u64 {
+    let s = Big { a: base + 10, b: base + 20, c: base + 30, d: base + 40 };
+    cb(base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, s, base + 7)
+}
+RS
+
+rustc +nightly --crate-type=cdylib -C panic=abort -C opt-level=3 -C target-cpu=x86-64-v3 \
+    "$TMP/byval_cdylib.rs" -o "$TMP/libbyval_llvm.so"
+rustc +nightly --crate-type=cdylib -Z codegen-backend="$SO" -C panic=abort -C opt-level=3 -C target-cpu=x86-64-v3 \
+    "$TMP/byval_cdylib.rs" -o "$TMP/libbyval_ftlc.so"
+
+cat > "$TMP/byval_host.c" <<'C'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { uint64_t a, b, c, d; } Big;
+typedef uint64_t (*take_big_fn)(uint64_t, Big, uint64_t);
+typedef uint64_t (*call_big_fn)(take_big_fn, uint64_t, uint64_t);
+typedef uint64_t (*take_many_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, Big, uint64_t);
+typedef uint64_t (*call_many_fn)(take_many_fn, uint64_t);
+
+static uint64_t c_take_big(uint64_t lead, Big s, uint64_t trail) {
+    return lead * 3 + s.a * 5 + s.b * 7 + s.c * 11 + s.d * 13 + trail * 17;
+}
+
+static uint64_t c_take_many(
+    uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4, uint64_t r5, uint64_t r6,
+    Big s, uint64_t r7
+) {
+    return r1 + r2 * 2 + r3 * 3 + r4 * 5 + r5 * 7 + r6 * 11 +
+           s.a * 13 + s.b * 17 + s.c * 19 + s.d * 23 + r7 * 29;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    void* h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
+    take_big_fn tb = (take_big_fn)dlsym(h, "ftlc_take_big");
+    call_big_fn cb = (call_big_fn)dlsym(h, "ftlc_call_big");
+    take_many_fn tm = (take_many_fn)dlsym(h, "ftlc_take_many_and_big");
+    call_many_fn cm = (call_many_fn)dlsym(h, "ftlc_call_many_and_big");
+    if (!tb || !cb || !tm || !cm) { fprintf(stderr, "dlsym failed\n"); return 1; }
+    Big s = { 101, 202, 303, 404 };
+    uint64_t v1 = tb(11, s, 99);
+    uint64_t v2 = cb(c_take_big, 11, 99);
+    uint64_t v3 = tm(1, 2, 3, 4, 5, 6, s, 77);
+    uint64_t v4 = cm(c_take_many, 100);
+    printf("BYVAL_OK v1=%llu v2=%llu v3=%llu v4=%llu\n",
+           (unsigned long long)v1, (unsigned long long)v2,
+           (unsigned long long)v3, (unsigned long long)v4);
+    dlclose(h);
+    return 0;
+}
+C
+
+cc -O2 "$TMP/byval_host.c" -ldl -o "$TMP/byval_host"
+b_llvm=$("$TMP/byval_host" "$TMP/libbyval_llvm.so")
+b_ftlc=$("$TMP/byval_host" "$TMP/libbyval_ftlc.so")
+echo "  LLVM: $b_llvm"
+echo "  FTLC: $b_ftlc"
+[[ "$b_llvm" == "$b_ftlc" ]] || { echo "MISMATCH in ByVal ABI test!" >&2; exit 1; }
+echo "ALL BYVAL CROSS-BOUNDARY ABI TESTS PASSED (0 DIFF)!"
+
+echo "==> 5. AVX2 variable shifts (psrlv/psllv/psrav) LLVM vs FTLC parity test"
+cat > "$TMP/vshift_test.rs" <<'RS'
+#[target_feature(enable = "avx2")]
+unsafe fn run() -> u64 {
+    use std::arch::x86_64::*;
+    let vs = _mm256_set_epi32(0x100, 0x200, 0x300, 0x400, -0x500, 0x600, -0x700, 0x800);
+    let vc = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+    let r = _mm256_srlv_epi32(vs, vc);
+    let l = _mm256_sllv_epi32(vs, vc);
+    let a = _mm256_srav_epi32(vs, vc);
+    let mut acc = 0u64;
+    for v in [r, l, a] {
+        acc = acc.rotate_left(7) ^ (_mm256_extract_epi64::<0>(v) as u64);
+        acc = acc.rotate_left(7) ^ (_mm256_extract_epi64::<1>(v) as u64);
+        acc = acc.rotate_left(7) ^ (_mm256_extract_epi64::<2>(v) as u64);
+        acc = acc.rotate_left(7) ^ (_mm256_extract_epi64::<3>(v) as u64);
+    }
+    acc
+}
+fn main() {
+    let v = if is_x86_feature_detected!("avx2") { unsafe { run() } } else { 0 };
+    println!("VSHIFT_OK val={v:#x}");
+}
+RS
+rustc +nightly -C panic=abort -C opt-level=3 -C target-cpu=x86-64-v3 "$TMP/vshift_test.rs" -o "$TMP/vshift_llvm"
+rustc +nightly -Z codegen-backend="$SO" -C panic=abort -C opt-level=3 -C target-cpu=x86-64-v3 "$TMP/vshift_test.rs" -o "$TMP/vshift_ftlc"
+vs_llvm=$("$TMP/vshift_llvm")
+vs_ftlc=$("$TMP/vshift_ftlc")
+echo "  LLVM: $vs_llvm"
+echo "  FTLC: $vs_ftlc"
+[[ "$vs_llvm" == "$vs_ftlc" ]] || { echo "MISMATCH in vshift test!" >&2; exit 1; }
+echo "ALL VSHIFT TESTS PASSED (0 DIFF)!"

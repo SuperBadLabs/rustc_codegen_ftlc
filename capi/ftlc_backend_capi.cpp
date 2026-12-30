@@ -13,7 +13,7 @@ using namespace Ftl::Backend;
 struct FtlcMod {
     Module mod;
     Vec<Function*> owned_funcs;
-    Function* indirect_sentinel = nullptr;
+    UnorderedMap<uint64_t, Function*> indirect_sentinels;
     UnorderedMap<const Function*, i32> func_addr_globals;
     UnorderedMap<const Function*, uint8_t> func_export_kind;
     UnorderedMap<const Function*, std::string> func_sections;
@@ -25,18 +25,33 @@ struct FtlcMod {
         for (Function* f : owned_funcs) delete f;
     }
 
-    Function* get_indirect_sentinel() {
-        if (!indirect_sentinel) {
-            auto* f = new Function;
+    Function* get_indirect_sentinel(uint64_t stack_mask = 0) {
+        if (auto it = indirect_sentinels.find(stack_mask); it != indirect_sentinels.end())
+            return it->second;
+        auto* f = new Function;
+        if (stack_mask == 0) {
             f->name = "__ftlc_indirect_call";
-            f->undefined = true;
-            f->is_indirect_sentinel = true;
-            f->writes_other = true;
-            f->attrs = 0;
-            owned_funcs.push_back(f);
-            indirect_sentinel = f;
+        } else {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "__ftlc_indirect_call_s%llx", (unsigned long long)stack_mask);
+            f->name = buf;
+            size_t max_bit = 0;
+            for (size_t j = 0; j < 64; ++j) {
+                if ((stack_mask >> j) & 1u) max_bit = j;
+            }
+            f->restrict_params.resize(max_bit + 2, 0);
+            for (size_t j = 0; j <= max_bit; ++j) {
+                if ((stack_mask >> j) & 1u) f->restrict_params[j + 1] |= 4;
+            }
         }
-        return indirect_sentinel;
+        f->undefined = true;
+        f->user_body = false;
+        f->is_indirect_sentinel = true;
+        f->writes_other = true;
+        f->attrs = 0;
+        owned_funcs.push_back(f);
+        indirect_sentinels.emplace(stack_mask, f);
+        return f;
     }
 };
 
@@ -291,14 +306,15 @@ void ftlc_func_set_sret_size(FtlcFn* f, uint32_t sret_size) {
     fn->sret_size = sret_size;
 }
 
-void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull) {
+void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull, int is_on_stack) {
     if (param_idx < 0) return;
     auto* fn = reinterpret_cast<Function*>(f);
     size_t idx = size_t(param_idx);
-    if (is_restrict || is_nonnull) {
+    if (is_restrict || is_nonnull || is_on_stack) {
         if (fn->restrict_params.size() <= idx) fn->restrict_params.resize(idx + 1, 0);
         if (is_restrict) fn->restrict_params[idx] |= 1;
         if (is_nonnull) fn->restrict_params[idx] |= 2;
+        if (is_on_stack) fn->restrict_params[idx] |= 4;
     }
     if (deref_bytes > 0) {
         if (fn->deref_params.size() <= idx) fn->deref_params.resize(idx + 1, 0);
@@ -353,8 +369,9 @@ FtlcInst* ftlc_emit_const(FtlcFn* f, FtlcBlock* b, uint8_t ty, int64_t val) {
     auto* fn = reinterpret_cast<Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
     Ty ft = to_ty(ty);
-    if (ft == Ty::I8) val &= 0xFF;
-    else if (ft == Ty::I16) val &= 0xFFFF;
+    if (ft == Ty::I8) val = i8(val);
+    else if (ft == Ty::I16) val = i16(val);
+    else if (ft == Ty::I32) val = i32(val);
     Inst* i = fn->new_inst(Op::Const, ft);
     i->imm = val;
     blk->append(i);
@@ -542,13 +559,37 @@ FtlcInst* ftlc_emit_call(FtlcFn* f, FtlcBlock* b, FtlcFn* callee, uint8_t ret_ty
     return reinterpret_cast<FtlcInst*>(i);
 }
 
-FtlcInst* ftlc_emit_call_indirect(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args) {
+FtlcInst* ftlc_emit_call_indirect_stack(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args, uint64_t stack_mask) {
     auto* fn = reinterpret_cast<Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Call, to_ty(ret_ty));
-    i->callee = m->get_indirect_sentinel();
+    i->callee = m->get_indirect_sentinel(stack_mask);
     i->ops.push_back(reinterpret_cast<Inst*>(fn_ptr));
     for (size_t k = 0; k < n_args; ++k) i->ops.push_back(reinterpret_cast<Inst*>(args[k]));
+    blk->append(i);
+    return reinterpret_cast<FtlcInst*>(i);
+}
+
+FtlcInst* ftlc_emit_call_indirect(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args) {
+    return ftlc_emit_call_indirect_stack(m, f, b, ret_ty, fn_ptr, args, n_args, 0);
+}
+
+FtlcInst* ftlc_emit_gop(FtlcFn* f, FtlcBlock* b, int64_t enc, FtlcInst* x, FtlcInst* y) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    auto* blk = reinterpret_cast<Block*>(b);
+    Inst* i = fn->new_inst(Op::GOp, Ty::I64);
+    i->imm = enc;
+    i->ops.push_back(reinterpret_cast<Inst*>(x));
+    i->ops.push_back(reinterpret_cast<Inst*>(y));
+    blk->append(i);
+    return reinterpret_cast<FtlcInst*>(i);
+}
+
+FtlcInst* ftlc_emit_rdtsc(FtlcFn* f, FtlcBlock* b) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    auto* blk = reinterpret_cast<Block*>(b);
+    Inst* i = fn->new_inst(Op::Syscall, Ty::I64);
+    i->imm = asm_imm(AsmOp::Rdtsc);
     blk->append(i);
     return reinterpret_cast<FtlcInst*>(i);
 }
@@ -827,6 +868,7 @@ static void devirtualize_const_fn_calls(Module& mod) {
             for (Inst* i : b->insts) {
                 if (i->op != Op::Call || !i->callee || !i->callee->is_indirect_sentinel || i->ops.empty())
                     continue;
+                if (!i->callee->restrict_params.empty()) continue;
                 Function* target = resolve_fn(i->ops[0]);
                 if (!target) continue;
                 i->callee = target;

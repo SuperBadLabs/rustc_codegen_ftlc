@@ -1115,7 +1115,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (vi, vt) = self.val_as_scalar(vv, vl);
                 let (n, et, _) = self.simd_info(dst.layout);
                 if dst_place.projection.is_empty() {
-                    if let Some(cv) = self.cx.eval_const_int_operand(self.instance, &args[0].node) {
+                    if let Some(cv) = self.eval_const_int(&args[0].node) {
                         self.bb_const_simd.insert(dst_place.local, vec![cv as u64; n]);
                     } else if !abi::is_float_ty(vt) {
                         self.bb_splat_scalar.insert(dst_place.local, (vi, vt));
@@ -1717,7 +1717,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 true
             }
             "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
-                let imm = self.cx.eval_const_int_operand(self.instance, &args[2].node).unwrap_or(0) as i64;
+                let imm = self.eval_const_int(&args[2].node).unwrap_or(0) as i64;
                 if sym.ends_with("512") {
                     let (av, al) = self.lower_operand(&args[0].node);
                     let (bv, bl) = self.lower_operand(&args[1].node);
@@ -1809,7 +1809,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let is_256 = sym.contains("256");
                 let vty = if is_256 { FtlcTy::V256 } else { FtlcTy::V128 };
                 let et = if is_pd { FtlcTy::F64 } else { FtlcTy::F32 };
-                let imm = self.cx.eval_const_int_operand(self.instance, &args[1].node).unwrap_or(0) as i64;
+                let imm = self.eval_const_int(&args[1].node).unwrap_or(0) as i64;
                 let (av, al) = self.lower_operand(&args[0].node);
                 let (a, _) = self.val_as_vec(av, al);
                 let opc = if is_pd { 0x09i64 } else { 0x08i64 }; // 66 0F 3A 08/09 (vroundps/vroundpd)
@@ -1902,7 +1902,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let is_256 = sym.contains("256");
                 let vty = if is_256 { FtlcTy::V256 } else { FtlcTy::V128 };
                 let et = if is_pd { FtlcTy::F64 } else { FtlcTy::F32 };
-                let imm = self.cx.eval_const_int_operand(self.instance, &args[2].node).unwrap_or(0) as i64;
+                let imm = self.eval_const_int(&args[2].node).unwrap_or(0) as i64;
                 let (av, al) = self.lower_operand(&args[0].node);
                 let (bv, bl) = self.lower_operand(&args[1].node);
                 let (a, _) = self.val_as_vec(av, al);
@@ -1969,7 +1969,224 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(v, FtlcTy::I64));
                 true
             }
-            s if s.starts_with("llvm.prefetch") => true,
+            s if s.starts_with("llvm.prefetch") || s == "llvm.x86.avx.vzeroupper" => true,
+            "llvm.x86.sse2.pavg.b" | "llvm.x86.avx2.pavg.b"
+            | "llvm.x86.sse2.pavg.w" | "llvm.x86.avx2.pavg.w" => {
+                let is_avx2 = sym.contains("avx2");
+                let vty = if is_avx2 { FtlcTy::V256 } else { FtlcTy::V128 };
+                let et = if sym.ends_with(".w") { FtlcTy::I16 } else { FtlcTy::I8 };
+                let opc = if sym.ends_with(".w") { 0xE3i64 } else { 0xE0i64 };
+                let ymm3 = if is_avx2 { (1i64 << 15) | (1i64 << 29) | (1i64 << 30) | (1i64 << 31) } else { 0 };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (b, _) = self.val_as_vec(bv, bl);
+                let ops = [a, b];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, vty as u8, et as u8, opc | ymm3, ops.as_ptr(), 2)
+                };
+                self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.subborrow.32" | "llvm.x86.subborrow.64"
+            | "llvm.x86.addcarry.32" | "llvm.x86.addcarry.64" => {
+                let is_sub = sym.contains("subborrow");
+                let wty = if sym.ends_with(".32") { FtlcTy::I32 } else { FtlcTy::I64 };
+                let wsz = ty_byte_size(wty);
+                let (cv, cl) = self.lower_operand(&args[0].node);
+                let (av, al) = self.lower_operand(&args[1].node);
+                let (bv, bl) = self.lower_operand(&args[2].node);
+                let (ci, ct) = self.val_as_scalar(cv, cl);
+                let (ai, at) = self.val_as_scalar(av, al);
+                let (bi, bt) = self.val_as_scalar(bv, bl);
+                let c32 = self.coerce_int(ci, ct, FtlcTy::I32, false);
+                let c_in32 = self.emit_binop(BinOp::Ne, FtlcTy::I32, c32, self.emit_const(FtlcTy::I32, 0));
+                let c_in = self.coerce_int(c_in32, FtlcTy::I32, wty, false);
+                let a = self.coerce_int(ai, at, wty, false);
+                let b = self.coerce_int(bi, bt, wty, false);
+                let (out_val, c_out32) = if is_sub {
+                    let d1 = self.emit_binop(BinOp::Sub, wty, a, b);
+                    let b1 = self.emit_binop(BinOp::Ult, FtlcTy::I32, a, b);
+                    let d2 = self.emit_binop(BinOp::Sub, wty, d1, c_in);
+                    let b2 = self.emit_binop(BinOp::Ult, FtlcTy::I32, d1, c_in);
+                    (d2, self.emit_binop(BinOp::Or, FtlcTy::I32, b1, b2))
+                } else {
+                    let s1 = self.emit_binop(BinOp::Add, wty, a, b);
+                    let c1 = self.emit_binop(BinOp::Ult, FtlcTy::I32, s1, a);
+                    let s2 = self.emit_binop(BinOp::Add, wty, s1, c_in);
+                    let c2 = self.emit_binop(BinOp::Ult, FtlcTy::I32, s2, s1);
+                    (s2, self.emit_binop(BinOp::Or, FtlcTy::I32, c1, c2))
+                };
+                let c_out8 = self.coerce_int(c_out32, FtlcTy::I32, FtlcTy::I8, false);
+                // Always use field offsets because rustc may reorder `(u8, u64)` tuple layout.
+                let off0 = dst.layout.fields.offset(0).bytes() as i64;
+                let off1 = dst.layout.fields.offset(1).bytes() as i64;
+                self.emit_store(FtlcTy::I8, self.emit_ptr_add(dst.ptr, off0), c_out8, 1);
+                self.emit_store(wty, self.emit_ptr_add(dst.ptr, off1), out_val, wsz);
+                true
+            }
+            "llvm.x86.sha256rnds2" => {
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (kv, kl) = self.lower_operand(&args[2].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (b, _) = self.val_as_vec(bv, bl);
+                let (k, _) = self.val_as_vec(kv, kl);
+                let enc = 0xCBi64 | (1i64 << 8) | 3072 | (1i64 << 36) | (1i64 << 35);
+                let ops = [a, b, k];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I32 as u8, enc, ops.as_ptr(), 3)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.sha256msg1" | "llvm.x86.sha256msg2"
+            | "llvm.x86.sha1nexte" | "llvm.x86.sha1msg1" | "llvm.x86.sha1msg2" => {
+                let opc = match sym {
+                    "llvm.x86.sha256msg1" => 0xCCi64,
+                    "llvm.x86.sha256msg2" => 0xCDi64,
+                    "llvm.x86.sha1nexte" => 0xC8i64,
+                    "llvm.x86.sha1msg1" => 0xC9i64,
+                    _ => 0xCAi64,
+                };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (b, _) = self.val_as_vec(bv, bl);
+                let enc = opc | (1i64 << 8) | 3072 | (1i64 << 36);
+                let ops = [a, b];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I32 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.sha1rnds4" => {
+                let imm = self.eval_const_int(&args[2].node).unwrap_or(0) as i64;
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (b, _) = self.val_as_vec(bv, bl);
+                let enc = 0xCCi64 | (2i64 << 8) | 3072 | (1i64 << 36) | (1i64 << 12) | ((imm & 0xFF) << 16);
+                let ops = [a, b];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I32 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.avx2.psrlv.d" | "llvm.x86.avx2.psrlv.d.256"
+            | "llvm.x86.avx2.psrlv.q" | "llvm.x86.avx2.psrlv.q.256"
+            | "llvm.x86.avx2.psllv.d" | "llvm.x86.avx2.psllv.d.256"
+            | "llvm.x86.avx2.psllv.q" | "llvm.x86.avx2.psllv.q.256"
+            | "llvm.x86.avx2.psrav.d" | "llvm.x86.avx2.psrav.d.256" => {
+                let is_256 = sym.ends_with(".256");
+                let is_q = sym.contains(".q");
+                let vty = if is_256 { FtlcTy::V256 } else { FtlcTy::V128 };
+                let et = if is_q { FtlcTy::I64 } else { FtlcTy::I32 };
+                let opc = if sym.contains("psllv") { 0x47i64 } else if sym.contains("psrav") { 0x46i64 } else { 0x45i64 };
+                let wbit = if is_q { 1i64 << 28 } else { 0 };
+                let ymm3 = if is_256 { (1i64 << 15) | (1i64 << 29) | (1i64 << 30) | (1i64 << 31) } else { 0 };
+                let enc = opc | (1i64 << 8) | wbit | (1i64 << 33) | ymm3;
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (b, _) = self.val_as_vec(bv, bl);
+                let ops = [a, b];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, vty as u8, et as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.rdtsc" => {
+                let ts = unsafe { (self.api.emit_rdtsc)(self.ftlc_fn, self.cur_bb) };
+                self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(ts, FtlcTy::I64));
+                true
+            }
+            "llvm.x86.sse42.crc32.32.8" | "llvm.x86.sse42.crc32.32.16"
+            | "llvm.x86.sse42.crc32.32.32" | "llvm.x86.sse42.crc32.64.64" => {
+                let width = if sym.ends_with(".8") { 1i64 } else if sym.ends_with(".16") { 2 } else if sym.ends_with(".32") { 4 } else { 8 };
+                let enc = width << 4;
+                let (cv, cl) = self.lower_operand(&args[0].node);
+                let (vv, vl) = self.lower_operand(&args[1].node);
+                let (ci, ct) = self.val_as_scalar(cv, cl);
+                let (vi, vt) = self.val_as_scalar(vv, vl);
+                let c64 = self.coerce_int(ci, ct, FtlcTy::I64, false);
+                let v64 = self.coerce_int(vi, vt, FtlcTy::I64, false);
+                let r64 = unsafe { (self.api.emit_gop)(self.ftlc_fn, self.cur_bb, enc, c64, v64) };
+                let dt = abi::layout_scalar_ty(dst.layout).unwrap_or(if width == 8 { FtlcTy::I64 } else { FtlcTy::I32 });
+                let r = self.coerce_int(r64, FtlcTy::I64, dt, false);
+                self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(r, dt));
+                true
+            }
+            "llvm.x86.avx512.pternlog.d.128" | "llvm.x86.avx512.pternlog.d.256" | "llvm.x86.avx512.pternlog.d.512"
+            | "llvm.x86.avx512.pternlog.q.128" | "llvm.x86.avx512.pternlog.q.256" | "llvm.x86.avx512.pternlog.q.512" => {
+                let imm = (self.eval_const_int(&args[3].node).unwrap_or(0) & 0xFF) as u8;
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (cv, cl) = self.lower_operand(&args[2].node);
+                let ap = self.val_as_ptr(av, al);
+                let bp = self.val_as_ptr(bv, bl);
+                let cp = self.val_as_ptr(cv, cl);
+                let n_qwords = (al.size.bytes() / 8) as i64;
+                // Pure bitwise truth-table IR (zero %zmm emitted).
+                for q in 0..n_qwords {
+                    let off = q * 8;
+                    let a = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(ap, off), 8);
+                    let b = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(bp, off), 8);
+                    let c = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, self.emit_ptr_add(cp, off), 8);
+                    let na = self.emit_unop(UnOp::Not, FtlcTy::I64, a);
+                    let nb = self.emit_unop(UnOp::Not, FtlcTy::I64, b);
+                    let nc = self.emit_unop(UnOp::Not, FtlcTy::I64, c);
+                    let mut acc: Option<*mut FtlcInst> = None;
+                    for m in 0u8..8 {
+                        if (imm >> m) & 1 != 0 {
+                            let ta = if (m & 4) != 0 { a } else { na };
+                            let tb = if (m & 2) != 0 { b } else { nb };
+                            let tc = if (m & 1) != 0 { c } else { nc };
+                            let ab = self.emit_binop(BinOp::And, FtlcTy::I64, ta, tb);
+                            let term = self.emit_binop(BinOp::And, FtlcTy::I64, ab, tc);
+                            acc = Some(match acc {
+                                None => term,
+                                Some(prev) => self.emit_binop(BinOp::Or, FtlcTy::I64, prev, term),
+                            });
+                        }
+                    }
+                    let res = acc.unwrap_or_else(|| self.emit_const(FtlcTy::I64, 0));
+                    self.emit_store(FtlcTy::I64, self.emit_ptr_add(dst.ptr, off), res, 8);
+                }
+                true
+            }
+            "llvm.x86.vcvtph2ps.128" | "llvm.x86.vcvtph2ps.256" => {
+                let is_256 = sym.ends_with(".256");
+                let vty = if is_256 { FtlcTy::V256 } else { FtlcTy::V128 };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let enc = 0x13i64 | (1i64 << 8) | (1i64 << 14) | (1i64 << 33)
+                    | if is_256 { (1i64 << 15) | (1i64 << 29) } else { 0 };
+                let ops = [a];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, vty as u8, FtlcTy::F32 as u8, enc, ops.as_ptr(), 1)
+                };
+                self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.vcvtps2ph.128" | "llvm.x86.vcvtps2ph.256" => {
+                let is_256 = sym.ends_with(".256");
+                let imm = self.eval_const_int(&args[1].node).unwrap_or(0) as i64;
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let enc = 0x1Di64 | (2i64 << 8) | (1i64 << 12) | ((imm & 0xFF) << 16)
+                    | (1i64 << 14) | (1i64 << 32) | (1i64 << 33)
+                    | if is_256 { (1i64 << 15) | (1i64 << 30) } else { 0 };
+                let ops = [a, a];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I16 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
             "llvm.x86.ssse3.pmul.hr.sw.128" | "llvm.x86.avx2.pmul.hr.sw" => {
                 let is_avx2 = sym.contains("avx2");
                 let vty = if is_avx2 { FtlcTy::V256 } else { FtlcTy::V128 };
@@ -2082,6 +2299,152 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let full = if vty == FtlcTy::V256 { -1i64 } else { 0xFFFFi64 };
                 let res = self.emit_binop(BinOp::Eq, FtlcTy::I32, mask, self.emit_const(FtlcTy::I32, full));
                 self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, FtlcTy::I32));
+                true
+            }
+            "llvm.x86.bmi.pdep.32" | "llvm.x86.bmi.pdep.64"
+            | "llvm.x86.bmi.pext.32" | "llvm.x86.bmi.pext.64"
+            | "llvm.x86.bmi.bzhi.32" | "llvm.x86.bmi.bzhi.64"
+            | "llvm.x86.bmi.bextr.32" | "llvm.x86.bmi.bextr.64" => {
+                let op_id = if sym.contains(".pdep.") {
+                    1i64
+                } else if sym.contains(".pext.") {
+                    2i64
+                } else if sym.contains(".bzhi.") {
+                    3i64
+                } else {
+                    4i64
+                };
+                let is_64 = sym.ends_with(".64");
+                let width = if is_64 { 8i64 } else { 4i64 };
+                let dt = if is_64 { FtlcTy::I64 } else { FtlcTy::I32 };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let (ai, at) = self.val_as_scalar(av, al);
+                let (bi, bt) = self.val_as_scalar(bv, bl);
+                let a64 = self.coerce_int(ai, at, FtlcTy::I64, false);
+                let b64 = self.coerce_int(bi, bt, FtlcTy::I64, false);
+                let r64 = unsafe {
+                    (self.api.emit_gop)(self.ftlc_fn, self.cur_bb, op_id | (width << 4), a64, b64)
+                };
+                let res = self.coerce_int(r64, FtlcTy::I64, dt, false);
+                self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, dt));
+                true
+            }
+            "llvm.x86.avx512.pshuf.b.512" => {
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (bv, bl) = self.lower_operand(&args[1].node);
+                let ap = self.val_as_ptr(av, al);
+                let bp = self.val_as_ptr(bv, bl);
+                let enc = 0x00i64 | (1i64 << 8); // 66 0F 38 00 (pshufb)
+                for chunk in 0..4i64 {
+                    let a_c = self.emit_load(FtlcTy::V128, FtlcTy::V128, false, self.emit_ptr_add(ap, chunk * 16), 16);
+                    let b_c = self.emit_load(FtlcTy::V128, FtlcTy::V128, false, self.emit_ptr_add(bp, chunk * 16), 16);
+                    let ops = [a_c, b_c];
+                    let res = unsafe {
+                        (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, enc, ops.as_ptr(), 2)
+                    };
+                    self.emit_store(FtlcTy::V128, self.emit_ptr_add(dst.ptr, chunk * 16), res, 16);
+                }
+                true
+            }
+            "llvm.x86.avx512.permvar.di.512" | "llvm.x86.avx512.permvar.df.512"
+            | "llvm.x86.avx512.permvar.di.256" | "llvm.x86.avx512.permvar.df.256"
+            | "llvm.x86.avx512.permvar.si.512" | "llvm.x86.avx512.permvar.sf.512"
+            | "llvm.x86.avx512.permvar.si.256" | "llvm.x86.avx512.permvar.sf.256" => {
+                let is_64 = sym.contains(".di.") || sym.contains(".df.");
+                let is_512 = sym.ends_with(".512");
+                let lane_ty = if is_64 { FtlcTy::I64 } else { FtlcTy::I32 };
+                let lane_bytes: i64 = if is_64 { 8 } else { 4 };
+                let n: i64 = match (is_64, is_512) {
+                    (true, true) => 8,
+                    (true, false) => 4,
+                    (false, true) => 16,
+                    (false, false) => 8,
+                };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (iv, il) = self.lower_operand(&args[1].node);
+                let src_p = self.val_as_ptr(av, al);
+                let idx_p = self.val_as_ptr(iv, il);
+                let align = lane_bytes as u32;
+                let mask_c = self.emit_const(FtlcTy::I64, n - 1);
+                let sh_c = self.emit_const(FtlcTy::I64, if is_64 { 3 } else { 2 });
+                for i in 0..n {
+                    let raw_idx = self.emit_load(lane_ty, lane_ty, false, self.emit_ptr_add(idx_p, i * lane_bytes), align);
+                    let idx64 = self.coerce_int(raw_idx, lane_ty, FtlcTy::I64, false);
+                    let masked = self.emit_binop(BinOp::And, FtlcTy::I64, idx64, mask_c);
+                    let byte_off = self.emit_binop(BinOp::Shl, FtlcTy::I64, masked, sh_c);
+                    let elem_p = self.emit_binop(BinOp::Add, FtlcTy::I64, src_p, byte_off);
+                    let val = self.emit_load(lane_ty, lane_ty, false, elem_p, align);
+                    self.emit_store(lane_ty, self.emit_ptr_add(dst.ptr, i * lane_bytes), val, align);
+                }
+                true
+            }
+            "llvm.x86.aesni.aesenc" | "llvm.x86.aesni.aesenclast"
+            | "llvm.x86.aesni.aesdec" | "llvm.x86.aesni.aesdeclast" => {
+                let op = if sym.ends_with(".aesenc") {
+                    0xDCi64
+                } else if sym.ends_with(".aesenclast") {
+                    0xDDi64
+                } else if sym.ends_with(".aesdec") {
+                    0xDEi64
+                } else {
+                    0xDFi64
+                };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (kv, kl) = self.lower_operand(&args[1].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let (k, _) = self.val_as_vec(kv, kl);
+                let enc = op | (1i64 << 8); // E38(op)
+                let ops = [a, k];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.aesni.aesimc" => {
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let enc = 0xDBi64 | (1i64 << 8) | (1i64 << 14); // E38(0xDB) | EUN
+                let ops = [a, a];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.aesni.aeskeygenassist" => {
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (a, _) = self.val_as_vec(av, al);
+                let imm = self.eval_const_int(&args[1].node).unwrap_or(0) as i64;
+                // E3A(0xDF) | EUN | EIMM(imm)
+                let enc = 0xDFi64 | (2i64 << 8) | (1i64 << 14) | (1i64 << 12) | ((imm & 0xFF) << 16);
+                let ops = [a, a];
+                let res = unsafe {
+                    (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, enc, ops.as_ptr(), 2)
+                };
+                self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                true
+            }
+            "llvm.x86.rdtscp" => {
+                unsafe {
+                    (self.api.emit_atomic)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        AtomicOp::Fence as u8,
+                        0,
+                        FtlcTy::None as u8,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                let ts = unsafe { (self.api.emit_rdtsc)(self.ftlc_fn, self.cur_bb) };
+                let aux = self.emit_const(FtlcTy::I32, 0);
+                let off0 = dst.layout.fields.offset(0).bytes() as i64;
+                let off1 = dst.layout.fields.offset(1).bytes() as i64;
+                self.emit_store(FtlcTy::I64, self.emit_ptr_add(dst.ptr, off0), ts, 8);
+                self.emit_store(FtlcTy::I32, self.emit_ptr_add(dst.ptr, off1), aux, 4);
                 true
             }
             _ => false,

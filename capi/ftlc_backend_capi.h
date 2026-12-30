@@ -232,7 +232,7 @@ FtlcFn* ftlc_mod_add_func(
 );
 void ftlc_func_set_inline_hint(FtlcFn* f, int always_inline, int no_inline);
 void ftlc_func_set_sret_size(FtlcFn* f, uint32_t sret_size);
-void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull);
+void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull, int is_on_stack);
 void ftlc_func_set_link_section(FtlcMod* m, FtlcFn* f, const char* section, int is_used);
 void ftlc_global_set_link_section(FtlcMod* m, int32_t glob_idx, const char* section, int is_used);
 void ftlc_block_set_cold(FtlcBlock* b, int hard_cold);
@@ -257,7 +257,10 @@ FtlcInst* ftlc_emit_select(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* cond, 
 void ftlc_emit_memcopy(FtlcFn* f, FtlcBlock* b, FtlcInst* dst, FtlcInst* src, int64_t nbytes, uint32_t align);
 FtlcInst* ftlc_emit_call(FtlcFn* f, FtlcBlock* b, FtlcFn* callee, uint8_t ret_ty, FtlcInst* const* args, size_t n_args);
 FtlcInst* ftlc_emit_call_indirect(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args);
+FtlcInst* ftlc_emit_call_indirect_stack(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args, uint64_t stack_mask);
 FtlcInst* ftlc_emit_call_hi(FtlcFn* f, FtlcBlock* b, uint8_t hi_ty, FtlcInst* call_inst);
+FtlcInst* ftlc_emit_gop(FtlcFn* f, FtlcBlock* b, int64_t enc, FtlcInst* x, FtlcInst* y);
+FtlcInst* ftlc_emit_rdtsc(FtlcFn* f, FtlcBlock* b);
 FtlcInst* ftlc_emit_phi(FtlcFn* f, FtlcBlock* b, uint8_t ty);
 void ftlc_phi_add_incoming(FtlcInst* phi, FtlcInst* val);
 FtlcInst* ftlc_emit_atomic(

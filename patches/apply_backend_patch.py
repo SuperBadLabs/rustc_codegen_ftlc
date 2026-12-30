@@ -358,6 +358,7 @@ patch(
                 for (Inst* i : b->insts) {
                     if (i->op != Op::Call || !i->callee || !i->callee->is_indirect_sentinel || i->ops.empty())
                         continue;
+                    if (!i->callee->restrict_params.empty()) continue;
                     Inst* fp = i->ops[0];
                     for (int step = 0; step < 4 && fp; ++step) {
                         if (fp->op == Op::Copy || fp->op == Op::Bitcast)
@@ -1255,6 +1256,137 @@ patch(
             checked_dominance(f, "rotate");
         }
         if (GATED(loops, count_up_loops(f))) {""",
+)
+
+# 19. v0.3.2: SysV AMD64 extern "C" stack ByVal ABI (bit 2 = 4 in restrict_params, zero sizeof(Function) growth).
+#     Indirect calls carry stack masks via per-mask sentinel Function*s (never touching Inst::imm, which aliases Inst::callee).
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    bool is_got_addr(const Inst* i) const {
+        if (i->op != Op::GlobalAddr || i->imm < 0) return false;
+        const IR::Global& g = mod_.globals[i->imm];
+        return g.is_extern || g.func_target != nullptr;
+    }""",
+    """    bool is_got_addr(const Inst* i) const {
+        if (i->op != Op::GlobalAddr || i->imm < 0) return false;
+        const IR::Global& g = mod_.globals[i->imm];
+        return g.is_extern || g.func_target != nullptr;
+    }
+    static bool is_stack_param(const Function& f, usize k) {
+        return k < f.restrict_params.size() && (f.restrict_params[k] & 4) != 0;
+    }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    "        for (int gi = 0, fi = 0; Ty t : f_.params) param_reg_.push_back(next_arg_reg(sse_arg(t), gi, fi));\n",
+    """        for (int gi = 0, fi = 0; param_reg_.size() < f_.params.size(); ) {
+            usize k = param_reg_.size();
+            if (is_stack_param(f_, k)) param_reg_.push_back(NoReg);
+            else param_reg_.push_back(next_arg_reg(sse_arg(f_.params[k]), gi, fi));
+        }
+""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    static bool has_stack_args(const Inst* call) {
+        if (call->ops.size() <= 6) return false;
+        int gi = 0, fi = 0;
+        for (const Inst* o : call->ops) ++(sse_arg(o->ty) ? fi : gi);
+        return gi > 6 || fi > 8;
+    }""",
+    """    static bool has_stack_args(const Inst* call) {
+        usize start_k = (call->callee && call->callee->is_indirect_sentinel) ? 1 : 0;
+        int gi = 0, fi = 0;
+        for (usize k = start_k; k < call->ops.size(); ++k) {
+            if (call->callee && is_stack_param(*call->callee, k)) return true;
+            ++(sse_arg(call->ops[k]->ty) ? fi : gi);
+        }
+        return gi > 6 || fi > 8;
+    }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (i->op == Op::Call) {
+            int gi = 0, fi = 0;
+            for (Inst* o : i->ops) {
+                i32 r = next_arg_reg(sse_arg(o->ty), gi, fi);
+                if (r >= 0 && !skip_[o->id] && intervals_[o->id].fixed_hint < 0)
+                    intervals_[o->id].fixed_hint = i8(r);
+            }
+        }""",
+    """        if (i->op == Op::Call) {
+            int gi = 0, fi = 0;
+            usize start_k = (i->callee && i->callee->is_indirect_sentinel) ? 1 : 0;
+            for (usize k = start_k; k < i->ops.size(); ++k) {
+                if (i->callee && is_stack_param(*i->callee, k)) continue;
+                Inst* o = i->ops[k];
+                i32 r = next_arg_reg(sse_arg(o->ty), gi, fi);
+                if (r >= 0 && !skip_[o->id] && intervals_[o->id].fixed_hint < 0)
+                    intervals_[o->id].fixed_hint = i8(r);
+            }
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        for (i64 k = 0; k < i64(f_.params.size()); ++k) {
+            bool fp = sse_arg(f_.params[k]);
+            Reg src = next_arg_reg(fp, gi, fi);""",
+    """        for (i64 k = 0; k < i64(f_.params.size()); ++k) {
+            bool fp = sse_arg(f_.params[k]);
+            Reg src = is_stack_param(f_, usize(k)) ? NoReg : next_arg_reg(fp, gi, fi);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """                    for (usize k = 1; k < i->ops.size(); ++k) {
+                        Inst* o = i->ops[k];
+                        if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
+                        else stack_args.push_back(o);
+                    }""",
+    """                    for (usize k = 1; k < i->ops.size(); ++k) {
+                        Inst* o = i->ops[k];
+                        if (i->callee && is_stack_param(*i->callee, k)) stack_args.push_back(o);
+                        else if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
+                        else stack_args.push_back(o);
+                    }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """                Vec<Inst*> stack_args;
+                int gi = 0, fi = 0;
+                for (Inst* o : i->ops) {
+                    if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
+                    else stack_args.push_back(o);
+                }""",
+    """                Vec<Inst*> stack_args;
+                int gi = 0, fi = 0;
+                for (usize k = 0; k < i->ops.size(); ++k) {
+                    Inst* o = i->ops[k];
+                    if (i->callee && is_stack_param(*i->callee, k)) stack_args.push_back(o);
+                    else if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
+                    else stack_args.push_back(o);
+                }""",
+)
+
+# 20. v0.3.2: Fix narrow (I32) constant-folding for signed Op::Sar, Op::SDiv, and Op::SRem in src/ir/util.h
+#     (previously shifted/divided zero-extended 64-bit value, breaking f32::total_cmp on negative NaNs at -O3).
+patch(
+    "src/ir/util.h",
+    """        case Op::Sar: r = x >> sh; return true;
+        case Op::Rotl: r = sh ? i64(ux << sh | ux >> ((wide ? 64 : 32) - sh)) : x; return true;
+        case Op::SDiv:
+        case Op::SRem:
+            if (y == 0 || y == -1) return false;
+            r = op == Op::SDiv ? x / y : x % y;
+            return true;""",
+    """        case Op::Sar: r = wide ? (x >> sh) : i64(i32(x) >> sh); return true;
+        case Op::Rotl: r = sh ? i64(ux << sh | ux >> ((wide ? 64 : 32) - sh)) : x; return true;
+        case Op::SDiv:
+        case Op::SRem: {
+            i64 sx = wide ? x : i32(x), sy = wide ? y : i32(y);
+            if (sy == 0 || sy == -1) return false;
+            r = op == Op::SDiv ? sx / sy : sx % sy;
+            return true;
+        }""",
 )
 
 print("All FTLC object-mode backend patches applied cleanly!")
