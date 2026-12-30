@@ -29,6 +29,7 @@ flowchart LR
 | **`v0.3.1`** | Debug `Operand::RuntimeChecks` fix, `rotate_counted_loops` AVX2, opt-in `FTLC_CGU_JOBS=N` fork-isolated CGUs | `2,049 / 2,049` debug tests, `png` `−11.3%` (`45.66 ms`), `83.7%` 6-domain (`4.02×` vs Clif), `1.85×` less build CPU |
 | **`v0.3.2`** | SysV `ByVal` stack ABI (Patch #19), `ftlc_emit_const` sign-ext + Patch #20 (`I32` `Sar`/`SDiv`/`SRem`), `WidePair`/128-bit tags/`SwitchInt`/`saturating_*`, BMI1/BMI2, SHA-NI, AES-NI, F16C, `0`-`%zmm` 512-bit decompositions | **`961 / 962` (`99.9%`)** Top-1,000 `-O3` builds (`100/100` Top 100, `83/83` `proc-macro`) · **`170 / 170` (`100.0%`)** Top-200 unit tests (`3,875` `#[test]` cases, `0` regressions) |
 | **`v0.4.0`** | Zero-dep DWARF v4 (`.debug_line`/`.debug_ranges`/`.debug_abbrev`/`.debug_info`), decoupled `.eh_frame` CFI + Itanium LSDA (`.gcc_except_table`), `panic=unwind` / `catch_unwind` / `Drop`-on-unwind / `#[should_panic]` / doctests, `FTL2` fork protocol, Patch #21 (`EhEdge` side-map + leaf invoke inlining) & DFS `is_trivial_cleanup_bb` | **`249 / 249` (`100.0%`)** Top-250 `-O3` + **`83 / 83`** `proc-macro` builds · **`177 / 177` (`100.0%`)** Top-200 stock `panic=unwind` unit tests (**`4,086`** `#[test]` cases, **`+211`**, 7 newly unlocked crates, `0` regressions) · `cargo_shootout` `-O3` unwind ~**`+3.9%`** geomean vs abort |
+| **`v0.4.1`** | Non-null aligned ZST local pointers (fixing FTLC-compiled host `serde_derive`), `take_eh_call` non-leaf invoke-site inlining propagation, `actions/checkout@v6` + `actions/cache@v5` (Node 24) | `serde_derive` no-`--target` **`0 DIFF`** · `cargo_shootout` unwind **`+2.9%`** geomean (`total_fns` `1,427 → 1,285`, `.eh_frame` `−6.7%`) · **`249/249`** Top-250 + **`177/177`** Top-200 (`4,086` tests, `0` regressions) |
 
 ---
 
@@ -160,6 +161,6 @@ FTLC `0.5.5`'s `src/arch/x64/codegen.cpp` **already computes `out_.dbg` (`FuncDe
 
 - **`resvg`/`tiny-skia` vectorization:** Vectorize `highp::gather` and `f32x16::save_to_u16x16` to push `resvg`/`image` from `37.9%` → `>= 70%` of LLVM 23 `-O3`.
 - **General inline-asm fallback:** Handle multi-instruction register-loop `asm!` blocks (starting with `zip-9.10.1` / `lzma-rust2`'s `decode_direct_bits_x86_64` — the sole remaining crate out of `962` Top-1,000 `crates.io` crates).
-- **CI hygiene:** Upgrade `actions/checkout` and `actions/cache` to resolve GitHub Actions' Node.js 20 deprecation warning.
+- **CI hygiene:** ~~Upgrade `actions/checkout` and `actions/cache` to resolve GitHub Actions' Node.js 20 deprecation warning.~~ *(Done in `v0.4.1`: `actions/checkout@v6`, `actions/cache@v5`.)*
 - **Upstream FTLC integration:** Upstream `object_mode` + Patch #20 (`src/ir/util.h` narrow `I32` `Sar`/`SDiv`/`SRem` constant folding) to `rysana-os/ftlc`.
 - **Longer term (`v1.0.0`):** Cross-crate FTLC ThinLTO IR cache in `.rlib` metadata, `rustc` `compiletest` run-pass conformance tracking, and `x86_64-pc-windows-msvc` (COFF) / `wasm32` evaluation.

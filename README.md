@@ -30,6 +30,12 @@ Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.1
 | **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.2s` vs **`11.9s`** vs `11.9s` | **`1.44×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`76.3%`** (`1.31×` vs LLVM) | **`2.45×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
 | **`resvg + tiny-skia + image`** (72 crates) | `79.7s` vs **`30.7s`** vs `26.6s` | **`2.59×` less** | `2.84` / **`5.27`** (`−46%` vs Clif) / `9.79 MB` | **`37.9%`** (`36.1% → 37.9%`, `2.64×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
 
+> **What Changed in `v0.4.1` (Bug-Fix & Polish Sprint):**
+> - **ZST Reference Niche Soundness Fix (`crates/rustc_codegen_ftlc/src/mir_lower.rs`, `tests/std_suite.rs`):** Fixed `FnCx::lower_place` returning `0x0` (NULL) for ZST locals (`local_slots[idx] == None`), which collided with `Option<&Zst>`'s `None` niche and caused FTLC-compiled host `serde_derive` (at `-O0`/`-O1`, when `--target` is omitted) to silently drop `visit_str`/`visit_bytes` match arms. Returning `layout.align.bytes().max(1)` makes `&Zst` non-null and properly aligned; `-Z unpretty=expanded` is now **`0 DIFF`** vs LLVM and `examples/cargo_shootout` runs identically without `--target`. Added ZST reference/niche/over-aligned ZST regression checks to `tests/std_suite.rs` and a host proc-macro check to `scripts/run_all_tests.sh`.
+> - **Non-Leaf Invoke-Site Inlining (`patches/apply_backend_patch.py`):** Replaced `erase_eh_call` with `take_eh_call` and propagated parent invoke EH edges onto cloned `Op::Call`s when inlining `has_eh_edges(g) == false` non-leaf wrappers (splitting blocks after `Call`/`CallHi`). Cuts `cargo_shootout` `-O3 -C panic=unwind` `total_fns` **`1,427 → 1,285` (`−142`)**, `.eh_frame` **`72.9 → 68.1 KB` (`−6.7%`)**, and brings idle geomean overhead vs `-C panic=abort` down to **`+2.9%`** (`serde_json` `2.79` vs `2.46 ms`, `miniz_oxide` `10.30` vs `10.37 ms`, `sha2_256` `26.34` vs `26.42 ms`, `indexmap_hm` `10.78` vs `10.44 ms`, `regex_lite` `72.91` vs `73.08 ms`).
+> - **CI Node.js 24 Upgrade (`.github/workflows/ci.yml`, `release.yml`):** Upgraded `actions/checkout@v4 → v6` and `actions/cache@v4 → v5` to eliminate GitHub Actions' Node.js 20 deprecation warnings.
+> - **Verified:** `249/249` Top-250 `-O3` builds (`15.0s`), `177/177` Top-200 stock `panic=unwind` unit tests (`4,086` `#[test]` cases, `0` regressions, `68.3s`), full `scripts/run_all_tests.sh` (`0 DIFF`).
+
 > **What Changed in `v0.4.0` (DWARF v4 Debuginfo & Full Itanium `panic=unwind` — Stock `cargo test`, `#[should_panic]`, & Doctests):**
 > - **Zero-Dependency DWARF v4 Writer (`crates/ftlc-sys/src/dwarf_eh.rs`, `obj_writer.rs`, `mir_lower.rs`):** Emits `.debug_line`, `.debug_ranges`, `.debug_abbrev`, and `.debug_info` (`DW_LANG_Rust = 0x001c`, `DW_TAG_compile_unit` + `DW_TAG_subprogram`) with zero new Cargo dependencies. Verified with `readelf -wl -wi -wf` (0 warnings/errors), `addr2line`, `gdb -batch` line breakpoints/backtraces, and exact `RUST_BACKTRACE=1` `file.rs:line:col` across `-O0`/`-O3` and `-C debuginfo=1`/`2`. `-C debuginfo=0 -C panic=abort` emits zero `.debug_*`/`.eh_frame`/`.gcc_except_table` sections.
 > - **Full Itanium `panic=unwind`, `.eh_frame` CFI & `.gcc_except_table` LSDA (Patch #21, `FTL2` Fork Protocol):** Added lock-guarded `EhEdge` side-map (`sizeof(Inst) == 64`, `sizeof(Block) == 128`, `sizeof(Function) == 504` preserved untouched), `AsmOp::EhEdgeCheck` / `AsmOp::EhExcPtr`, decoupled `unwind_tables` CFI, `omit_fp_` `stack_bytes` CFI fixes, `FTL1 → FTL2` wire format for `FTLC_CGU_JOBS=N`, real `AssertKind` panic messages, `_Unwind_Resume`, and real `core::intrinsics::catch_unwind`. `cargo-ftlc` now defaults to Rust's standard **`panic=unwind`** (no forced `-C panic=abort` or `-Z panic-abort-tests`).
@@ -103,7 +109,7 @@ git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.4.0)
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.4.1)
 cargo +nightly build --release --workspace
 ```
 

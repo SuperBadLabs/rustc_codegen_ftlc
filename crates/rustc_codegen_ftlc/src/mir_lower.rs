@@ -1604,7 +1604,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub(crate) fn lower_place(&mut self, place: Place<'tcx>) -> PlaceRef<'tcx> {
         let mut layout = self.local_layouts[place.local.as_usize()];
         let mut ptr = self.local_slots[place.local.as_usize()]
-            .unwrap_or_else(|| self.emit_const(FtlcTy::I64, 0));
+            .unwrap_or_else(|| self.emit_const(FtlcTy::I64, layout.align.bytes().max(1) as i64));
         let mut extra: Option<*mut FtlcInst> = None;
 
         for elem in place.projection {

@@ -90,6 +90,11 @@ rustc +nightly --edition 2021 --test -Z codegen-backend="$SO" -C panic=unwind -C
 "$UNWIND_TMP/should_panic_smoke" --quiet
 echo "--> PASS rustc --test #[should_panic] (-O3)"
 
+echo "--> Building & running examples/cargo_shootout with host FTLC proc-macro (no --target)"
+RUSTC_WRAPPER="" RUSTFLAGS="-Z codegen-backend=$SO -C target-cpu=x86-64-v3" \
+    cargo +nightly run --release --manifest-path "$ROOT/examples/cargo_shootout/Cargo.toml" \
+    --target-dir "$TMP/host_proc_macro" --quiet
+
 echo "============================================================"
 echo "ALL TESTS & FLAGSHIP SMOKE CHECKS PASSED (0 DIFF)"
 echo "============================================================"

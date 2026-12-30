@@ -432,6 +432,49 @@ fn test_v032_regressions() -> u64 {
         ^ x86
 }
 
+#[derive(Copy, Clone)]
+struct MyZst;
+
+#[repr(align(64))]
+#[derive(Copy, Clone)]
+struct Aligned64Zst;
+
+#[allow(dead_code)]
+struct RepZst<'a>(&'a MyZst);
+
+#[inline(never)]
+fn opt_zst_ref(x: &MyZst) -> Option<RepZst<'_>> {
+    Some(RepZst(x))
+}
+
+#[inline(never)]
+fn test_zst_ref_niche() {
+    let u = ();
+    let z = MyZst;
+    let a = Aligned64Zst;
+    let ou = Some(&u);
+    let oz = Some(&z);
+    let oa = Some(&a);
+    assert!(std::hint::black_box(ou).is_some());
+    assert!(std::hint::black_box(oz).is_some());
+    assert!(std::hint::black_box(oa).is_some());
+    let pz = &z as *const MyZst as usize;
+    let pa = &a as *const Aligned64Zst as usize;
+    assert_ne!(std::hint::black_box(pz), 0);
+    assert_ne!(std::hint::black_box(pa), 0);
+    assert_eq!(std::hint::black_box(pa) % 64, 0);
+    let nn = std::ptr::NonNull::from(&z);
+    assert_ne!(std::hint::black_box(nn.as_ptr() as usize), 0);
+    let arr = [&z, &z, &z];
+    let mut items = arr.iter().map(|&r| opt_zst_ref(r));
+    let mut cnt = 0usize;
+    while let Some(opt) = std::hint::black_box(items.next()) {
+        assert!(opt.is_some());
+        cnt += 1;
+    }
+    assert_eq!(cnt, 3);
+}
+
 fn main() {
     let r1 = test_vec_and_utf8();
     let r2 = test_collections();
@@ -441,6 +484,7 @@ fn main() {
     let r6 = test_wave1_abi_fp_u128();
     let r7 = test_wave6_upcast_narrow_trunc();
     let r8 = test_v032_regressions();
+    test_zst_ref_niche();
     println!(
         "STD_SUITE_OK v={} c={} i128={} dyn={} thr={} log={} io={} w1={} w6={} v032={}",
         r1, r2, r3, r4a, r4b, r4c, r5, r6, r7, r8

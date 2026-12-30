@@ -1423,7 +1423,7 @@ struct EhEdge {
 extern bool eh_edges_marked;
 [[nodiscard]] Vec<EhEdge>* eh_edges_of(const Function& f, bool make = false);
 void clear_eh_edges(const Function& f);
-void erase_eh_call(const Function& f, const Inst* c);
+bool take_eh_call(const Function& f, const Inst* c, EhEdge& out);
 [[nodiscard]] inline bool has_eh_edges(const Function& f) {
     return std::atomic_ref<bool>(eh_edges_marked).load(std::memory_order_relaxed) && eh_edges_of(f);
 }
@@ -1462,21 +1462,32 @@ void clear_eh_edges(const Function& f) {
     std::lock_guard<Mutex> lock(eh_edge_mu);
     if (eh_edge_lists) eh_edge_lists->erase(&f);
 }
-void erase_eh_call(const Function& f, const Inst* c) {
+bool take_eh_call(const Function& f, const Inst* c, EhEdge& out) {
     std::lock_guard<Mutex> lock(eh_edge_mu);
-    if (!eh_edge_lists) return;
+    if (!eh_edge_lists) return false;
     auto it = eh_edge_lists->find(&f);
-    if (it == eh_edge_lists->end()) return;
+    if (it == eh_edge_lists->end()) return false;
     Vec<EhEdge>& v = *it->second;
+    bool found = false;
     usize w = 0;
-    for (usize k = 0; k < v.size(); ++k)
-        if (v[k].call != c) v[w++] = v[k];
+    for (usize k = 0; k < v.size(); ++k) {
+        if (v[k].call == c) {
+            if (!found) {
+                out = v[k];
+                found = true;
+            }
+        } else {
+            v[w++] = v[k];
+        }
+    }
     v.resize(w);
     if (v.empty()) eh_edge_lists->erase(it);
+    return found;
 }""",
 )
 
-# 21c. Do not inline callees with EH edges; allow inlining 0-call leaf callees through invoke call sites.
+# 21c. Do not inline callees with EH edges; propagate parent invoke edges when inlining
+#      has_eh_edges(g) == false callees through invoke call sites.
 patch(
     "src/ir/inline.cpp",
     """static bool may_copy_body(const Function& g) {
@@ -1496,7 +1507,17 @@ patch(
     "src/ir/inline.cpp",
     """    if (call->ops.size() < g->params.size() || call->musttail) return false;""",
     """    if (call->ops.size() < g->params.size() || call->musttail) return false;
-    if (caller && has_eh_call(*caller, call) && !is_eh_leaf(*g)) return false;""",
+    if (caller && has_eh_call(*caller, call)) {
+        if (caller == g) return false;
+        if (!is_eh_leaf(*g)) {
+            Block* cb = call->block;
+            Inst* term = cb->terminator();
+            if (!term || term->op != Op::CondBr || cb->succs.size() != 2
+                || term->ops[0]->op != Op::Syscall || asm_kind(term->ops[0]) != AsmOp::EhEdgeCheck
+                || cb->succs[0]->count_leading(Op::Phi) != 0)
+                return false;
+        }
+    }""",
 )
 patch(
     "src/ir/inline.cpp",
@@ -1509,25 +1530,88 @@ patch(
     """        if (Facts::on) [[unlikely]] Facts::inlined(f_, g, call);
         if (splice && inline_straight(call)) return;""",
     """        if (Facts::on) [[unlikely]] Facts::inlined(f_, g, call);
-        if (has_eh_call(f_, call)) {
-            erase_eh_call(f_, call);
-            Block* b = call->block;
-            Inst* term = b->terminator();
-            if (term && term->op == Op::CondBr && b->succs.size() == 2
+        EhEdge parent_eh{};
+        bool had_eh = take_eh_call(f_, call, parent_eh);
+        if (had_eh) {
+            Block* cb = call->block;
+            Inst* term = cb->terminator();
+            if (term && term->op == Op::CondBr && cb->succs.size() == 2
                 && term->ops[0]->op == Op::Syscall && asm_kind(term->ops[0]) == AsmOp::EhEdgeCheck) {
-                Block* lp = b->succs[0];
-                Block* ok = b->succs[1];
+                Block* lp = cb->succs[0];
+                Block* ok = cb->succs[1];
+                parent_eh.landing = lp;
                 if (lp->count_leading(Op::Phi) == 0) {
                     Inst* chk = term->ops[0];
                     term->op = Op::Br;
                     term->ops.clear();
-                    b->succs = {ok};
-                    if (auto it = find(lp->preds, b); it != lp->preds.end()) lp->preds.erase(it);
-                    if (chk->block == b) b->erase_at(b->index_of(chk));
+                    cb->succs = {ok};
+                    if (auto it = find(lp->preds, cb); it != lp->preds.end()) lp->preds.erase(it);
+                    if (chk->block == cb) cb->erase_at(cb->index_of(chk));
                 }
             }
         }
-        if (splice && inline_straight(call)) return;""",
+        if (splice && (!had_eh || is_eh_leaf(g)) && inline_straight(call)) return;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        struct RetSite { Block* b; Inst* lo; Inst* hi; };
+        Vec<RetSite> rets;""",
+    """        struct RetSite { Block* b; Inst* lo; Inst* hi; };
+        Vec<RetSite> rets;
+        Vec<Inst*> cloned_calls;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """                nb->append(ni);
+            }
+        }
+        if (!f_.lines.empty()) [[unlikely]]""",
+    """                if (had_eh && ni->op == Op::Call) cloned_calls.push_back(ni);
+                nb->append(ni);
+            }
+        }
+        if (!f_.lines.empty()) [[unlikely]]""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """            repl_.set(hi, hi_res);
+        }""",
+    """            repl_.set(hi, hi_res);
+        }
+        if (had_eh && parent_eh.landing && !cloned_calls.empty()) {
+            for (Inst* nc : cloned_calls) {
+                Block* nb = nc->block;
+                auto pos = find(nb->insts, nc);
+                if (pos == nb->insts.end()) continue;
+                auto split_after = pos + 1;
+                if (split_after != nb->insts.end() && (*split_after)->op == Op::CallHi
+                    && !(*split_after)->ops.empty() && (*split_after)->ops[0] == nc)
+                    ++split_after;
+                Block* after = f_.new_block();
+                after->count = nb->count;
+                after->cold = nb->cold;
+                after->hint_cold = nb->hint_cold;
+                after->in_handler = nb->in_handler;
+                after->dispatch = nb->dispatch;
+                usize split_idx = usize(split_after - nb->insts.begin());
+                after->set_insts(Vec<Inst*>(split_after, nb->insts.end()));
+                for (Inst* mv : after->insts) mv->block = after;
+                nb->erase_range(split_idx, nb->insts.size() - split_idx);
+                after->succs = nb->succs;
+                for (Block* sx : after->succs) sx->preds.replace(nb, after);
+                Inst* chk = f_.new_inst(Op::Syscall, Ty::I32);
+                chk->imm = asm_imm(AsmOp::EhEdgeCheck);
+                chk->boolean = true;
+                nb->append(chk);
+                Inst* br = f_.new_inst(Op::CondBr, Ty::None);
+                br->ops.push_back(chk);
+                nb->append(br);
+                nb->succs = {parent_eh.landing, after};
+                parent_eh.landing->preds.push_back(nb);
+                after->preds = {nb};
+                eh_edges_of(f_, true)->push_back({nc, parent_eh.landing, parent_eh.kind});
+            }
+        }""",
 )
 patch(
     "src/ir/jumpthread.cpp",
