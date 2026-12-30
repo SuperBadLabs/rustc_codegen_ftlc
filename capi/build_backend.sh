@@ -60,7 +60,7 @@ if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
     fi
     echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
     "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
-        "${EXTRA_FLAGS[@]}" \
+        ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
         -DFTL_ARCH_A64 -DFTL_OS_MACOS -D__ftl_host_os__=1 \
         -install_name @rpath/libftlc_backend.dylib \
         -I"$FTLC_DIR/src" \
