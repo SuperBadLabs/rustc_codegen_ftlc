@@ -63,8 +63,8 @@ jobs:
           bash scripts/run_all_tests.sh
 
   macos-aarch64:
-    name: Build & Test (macos-14, aarch64-apple-darwin)
-    runs-on: macos-14
+    name: Build & Test (macos-15, aarch64-apple-darwin)
+    runs-on: macos-15
     steps:
       - name: Checkout rustc_codegen_ftlc
         uses: actions/checkout@v6
@@ -146,9 +146,13 @@ jobs:
         run: |
           git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
 
-      - name: Build libftlc_backend.so (g++ aarch64)
+      - name: Install g++-14 (C++23 support for FTLC)
         run: |
-          bash capi/build_backend.sh
+          sudo apt-get update -qq && sudo apt-get install -y -qq g++-14
+
+      - name: Build libftlc_backend.so (g++-14 aarch64)
+        run: |
+          CXX=g++-14 bash capi/build_backend.sh
 
       - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
         run: |

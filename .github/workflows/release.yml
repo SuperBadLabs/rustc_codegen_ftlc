@@ -25,7 +25,7 @@ jobs:
             ext: so
             self_hosted: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: dylib
             self_hosted: false
           - target: aarch64-unknown-linux-gnu
@@ -61,10 +61,19 @@ jobs:
           FTLC_BIN="$PWD/.ftlc-bin/ftlc" FTLC_SHARED_BIN="$PWD/.ftlc-bin/ftlc-shared" bash capi/build_backend.sh
           RUSTC_WRAPPER="" cargo +nightly build --release --workspace
 
+      - name: Install g++-14 (C++23 support for Linux aarch64)
+        if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq g++-14
+
       - name: Build backend & workspace (ARM64)
         if: ${{ !matrix.self_hosted }}
         run: |
-          bash capi/build_backend.sh
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            CXX=g++-14 bash capi/build_backend.sh
+          else
+            bash capi/build_backend.sh
+          fi
           RUSTC_WRAPPER="" cargo +nightly build --release --workspace
 
       - name: Verify release artifacts (0 DIFF)
