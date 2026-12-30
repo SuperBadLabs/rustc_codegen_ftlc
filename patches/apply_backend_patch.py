@@ -3126,4 +3126,11 @@ patch(
     }""",
 )
 
+# 24. src/support/sanity.h: allow Apple Clang 17+ (Xcode 16.3+, based on LLVM 19 with C++23 deducing this)
+patch(
+    "src/support/sanity.h",
+    "#elif !defined(__FTLC__) && (defined(__clang__) ? __clang_major__ < 18 : __GNUC__ < 14)\n",
+    "#elif !defined(__FTLC__) && (defined(__apple_build_version__) ? __clang_major__ < 17 : defined(__clang__) ? __clang_major__ < 18 : __GNUC__ < 14)\n",
+)
+
 print("All FTLC object-mode backend patches applied cleanly!")

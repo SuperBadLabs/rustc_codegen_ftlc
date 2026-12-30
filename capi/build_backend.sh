@@ -53,8 +53,10 @@ python3 "$ROOT/patches/apply_backend_patch.py" "$FTLC_DIR"
 if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
     CXX_BIN="${CXX:-clang++}"
     EXTRA_FLAGS=()
+    "$CXX_BIN" --version
     if [[ "$CXX_BIN" != "clang++" && "$CXX_BIN" != "/usr/bin/clang++" ]]; then
-        EXTRA_FLAGS+=(-isysroot "$(xcrun --show-sdk-path)")
+        SDK_PATH="$(xcrun --show-sdk-path)"
+        EXTRA_FLAGS+=(-isysroot "$SDK_PATH" -nostdinc++ -isystem "$SDK_PATH/usr/include/c++/v1")
     fi
     echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
     "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
