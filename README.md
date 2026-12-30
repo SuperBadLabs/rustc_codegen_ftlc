@@ -6,28 +6,33 @@
 
 It bridges the classic gap between **Cranelift** (fast compiles, slow optimized code) and **LLVM** (fast code, heavy compile CPU):
 
-- **Runtime Performance (`v0.3.0`):** **`84.9%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.18×` gap; **all-7 geomean `75.2%`**, **`+16.6 pts` vs `v0.2.0`!**) — **`90.2%` on `fd`**, **`88.7%` on `tokio`/`axum`** (`1.02×` on `async_plain`), **`86.7%` on `ripgrep`**, **`84.0%` on `ruff`** (`1.10×` on `ruff format`), **`83.6%` on `wasmi`** (`+19.1 pts` vs `v0.2.0`!), **`77.0%` on `simd/codecs`** (`1.03×` on `simd-json`, `1.09×` on `lz4_flex`), and **`36.1%` on `resvg`/`image`** (`svg` **`6.04×` faster** than `v0.2.0`, `jpg_resize` **`2.80×` faster**!) — **`4.09×` geomean faster than Cranelift `-O3`** (up to **`96.22×`** faster on `ripgrep -ic` Teddy!).
-- **Compile Speed:** **`1.86×` geomean less cold build CPU** than LLVM 23 `-O3` (up to **`2.94×`** less on `ripgrep`, **`2.59×`** less on `resvg`/`image`, **`2.39×`** less on `wasmi`, and **`0.30 s`** incremental rebuilds on the 253-crate `ruff` monorepo — faster than both LLVM and Cranelift).
-- **Correctness:** **`0 DIFF`** bit-for-bit output parity against LLVM 23 `-O3` across all 7 domains (including pixel-exact SVG/PNG/JPEG where Cranelift aborts with `SIGABRT`), **`2,046 / 2,046` (`100%`)** upstream unit & integration tests passing (`ripgrep` 1,366 + `ruff` 381 [`352` core 4-crate + `29` `ruff_python_literal`] + `fd` 299), **`0` stray `%zmm`/`vmovdqu64`** outside `blake3`'s upstream AVX-512 `.S`, and verified `#[used]`/`#[link_section]`/`SHF_GNU_RETAIN`, `cdylib` (`dlopen`), and `proc-macro` support.
+- **Runtime Performance (`v0.3.1`):** **`83.7%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.19×` gap; **all-7 geomean `74.8%`**) — **`90.1%` on `ripgrep`** (`0.97×` on `dir_walk_321`!), **`86.7%` on `tokio`/`axum`** (`1.07×` on `async_plain`), **`84.7%` on `ruff`** (`1.07×` on `ruff format`), **`84.0%` on `wasmi`** (`1.02×` on `sieve`, `5.27×` vs Clif), **`81.2%` on `fd`** (25-run stabilized), **`76.3%` on `simd/codecs`** (`1.04×` on `simd-json`, `1.12×` on `lz4_flex`), and **`37.9%` on `resvg`/`image`** (`png` **`45.66 ms`**, `−11.3%` faster than `v0.3.0` via AVX2 `rotate_counted_loops`!) — **`4.02×` geomean faster than Cranelift `-O3`** (up to **`95.83×`** faster on `ripgrep -ic` Teddy!).
+- **Compile Speed:** **`1.85×` geomean less cold build CPU** than LLVM 23 `-O3` (up to **`2.85×`** less on `ripgrep`, **`2.59×`** less on `resvg`/`image`, **`2.36×`** less on `wasmi`, and **`0.31 s`** incremental rebuilds on the 253-crate `ruff` monorepo — faster than both LLVM and Cranelift).
+- **Correctness:** **`0 DIFF`** bit-for-bit output parity against LLVM 23 `-O3` across all 7 domains (including pixel-exact SVG/PNG/JPEG where Cranelift aborts with `SIGABRT`), **`2,049 / 2,049` (`100%`)** debug upstream unit & integration tests passing (`ripgrep` 1,366 + `ruff` 384 + `fd` 299), **`0` stray `%zmm`/`vmovdqu64`** outside `blake3`'s upstream AVX-512 `.S`, and verified `#[used]`/`#[link_section]`/`SHF_GNU_RETAIN`, `cdylib` (`dlopen`), `proc-macro`, and opt-in `FTLC_CGU_JOBS=N` fork-isolated compilation.
 - **Self-Contained Backend:** `libftlc_backend.so` (`4.0 MB`, `0 DT_NEEDED`, `0 %fs:`) is built by FTLC itself from a minimal object-mode patch on upstream `ftlc 0.5.5`.
 
 ---
 
-## 7-Domain Flagship Benchmark Matrix (`v0.3.0`)
+## 7-Domain Flagship Benchmark Matrix (`v0.3.1`)
 
 ![7-Domain Flagship Matrix](docs/charts/rust_05_flagship_matrix.svg)
 
-Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.103.0-nightly (543beefeb)`, FTLC `0.5.5`, `-C target-cpu=x86-64-v3 -C panic=abort`, `RUSTC_WRAPPER=""`, `CARGO_PROFILE_RELEASE_LTO=off` (offline, median of 3 builds / 5 runtime runs):
+Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.103.0-nightly`, FTLC `0.5.5`, `-C target-cpu=x86-64-v3 -C panic=abort`, `RUSTC_WRAPPER=""`, `CARGO_PROFILE_RELEASE_LTO=off` (offline, median of 3 cold builds / 5 runtime runs; `fd` 25-run, `async` 15-run, and `resvg/image` 7-run warmed medians):
 
-| Flagship Project (Crates) | Cold Build CPU: LLVM vs **FTLC** vs Clif | Build CPU vs LLVM | `.text` Size: LLVM / **FTLC** / Clif | Runtime vs **LLVM 23 `-O3`** (`v0.2 → v0.3`) | Runtime vs **Cranelift `-O3`** | Verification |
+| Flagship Project (Crates) | Cold Build CPU: LLVM vs **FTLC** vs Clif | Build CPU vs LLVM | `.text` Size: LLVM / **FTLC** / Clif | Runtime vs **LLVM 23 `-O3`** (`v0.3.0 → v0.3.1`) | Runtime vs **Cranelift `-O3`** | Verification |
 |---|---|---:|---|---:|---:|---|
-| **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.2s` vs **`85.1s`** vs `83.8s` | **`1.20×` less** (`0.80s` incr) | `2.53` / **`4.36`** (`−31%` vs Clif) / `6.34 MB` | **`90.2%`** (`1.11×` vs LLVM) | **`1.62×` faster** | `0 DIFF` • `299/299` tests |
-| **`tokio + hyper + axum`** (51 crates) | `26.6s` vs **`17.1s`** vs `17.0s` | **`1.55×` less** | `0.84` / **`1.25`** (`−49%` vs Clif) / `2.44 MB` | **`88.7%`** (`83.6% → 88.7%`, `1.13×`) | **`1.74×` faster** | `0 DIFF` (30k HTTP + 50k tasks) |
-| **`BurntSushi/ripgrep v16.0.0`** (40+ crates) | `43.9s` vs **`14.9s`** vs `14.5s` | **`2.94×` less** (`3.81s` wall) | `2.42` / **`4.33`** (`−34%` vs Clif) / `6.52 MB` | **`86.7%`** (`82.6% → 86.7%`, `1.15×`) | **`38.67×` faster** | `0 DIFF` • `1,366/1,366` tests |
-| **`astral-sh/ruff v0.17.8`** (253 crates) | `420.7s` vs **`266.5s`** vs `255.5s` | **`1.58×` less** (`0.30s` incr) | `16.65` / **`33.99`** (`−36%` vs Clif) / `52.83 MB` | **`84.0%`** (`1.19×` vs LLVM) | **`3.41×` faster** | `0 DIFF` • `381/381` lib tests |
-| **`wasmi v0.40.0`** (25 crates, WASM VM) | `32.1s` vs **`13.4s`** vs `11.7s` | **`2.39×` less** (`4.04s` wall) | `2.31` / **`3.70`** (`−43%` vs Clif) / `6.45 MB` | **`83.6%`** (`64.5% → 83.6%`, `1.20×`) | **`5.12×` faster** | `0 DIFF` (4 WASM kernels) |
-| **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.1s` vs **`11.8s`** vs `11.7s` | **`1.46×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`77.0%`** (`72.4% → 77.0%`, `1.30×`) | **`2.46×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
-| **`resvg + tiny-skia + image`** (72 crates) | `79.3s` vs **`30.6s`** vs `26.4s` | **`2.59×` less** | `2.84` / **`5.22`** (`−47%` vs Clif) / `9.79 MB` | **`36.1%`** (`13.5% → 36.1%`, `2.77×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+| **`BurntSushi/ripgrep v16.0.0`** (40+ crates) | `43.5s` vs **`15.3s`** vs `14.5s` | **`2.85×` less** (`3.85s` wall) | `2.42` / **`4.35`** (`−33%` vs Clif) / `6.52 MB` | **`90.1%`** (`86.7% → 90.1%`, `1.11×`) | **`38.67×` faster** | `0 DIFF` • `1,366/1,366` debug tests |
+| **`tokio + hyper + axum`** (51 crates) | `26.5s` vs **`17.3s`** vs `17.0s` | **`1.53×` less** | `0.84` / **`1.26`** (`−48%` vs Clif) / `2.44 MB` | **`86.7%`** (`1.15×`, 15-run warmed) | **`1.71×` faster** | `0 DIFF` (30k HTTP + 50k tasks) |
+| **`astral-sh/ruff v0.17.8`** (253 crates) | `420.0s` vs **`265.8s`** vs `254.4s` | **`1.58×` less** (`0.31s` incr) | `16.65` / **`34.10`** (`−35%` vs Clif) / `52.83 MB` | **`84.7%`** (`84.0% → 84.7%`, `1.18×`) | **`3.38×` faster** | `0 DIFF` • `384/384` debug lib tests |
+| **`wasmi v0.40.0`** (25 crates, WASM VM) | `31.9s` vs **`13.5s`** vs `11.7s` | **`2.36×` less** (`4.04s` wall) | `2.31` / **`3.69`** (`−43%` vs Clif) / `6.45 MB` | **`84.0%`** (`83.6% → 84.0%`, `1.19×`) | **`5.27×` faster** | `0 DIFF` (4 WASM kernels) |
+| **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.4s` vs **`85.2s`** vs `83.2s` | **`1.20×` less** (`0.80s` incr) | `2.53` / **`4.38`** (`−31%` vs Clif) / `6.34 MB` | **`81.2%`** (`1.23×`, 25-run warmed) | **`1.47×` faster** | `0 DIFF` • `299/299` debug tests |
+| **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.2s` vs **`11.9s`** vs `11.9s` | **`1.44×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`76.3%`** (`1.31×` vs LLVM) | **`2.45×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
+| **`resvg + tiny-skia + image`** (72 crates) | `79.7s` vs **`30.7s`** vs `26.6s` | **`2.59×` less** | `2.84` / **`5.27`** (`−46%` vs Clif) / `9.79 MB` | **`37.9%`** (`36.1% → 37.9%`, `2.64×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+
+> **What Changed in `v0.3.1`:**
+> - **Debug `Operand::RuntimeChecks` Fix (`mir_lower.rs`):** Replaced hardcoded `0` with `checks.value(self.tcx.sess)` in both `eval_const_int_operand` and `lower_operand`, fixing debug-mode `ripgrep`'s `<u32>::overflowing_pow` link error. All 3 upstream debug test suites pass **`2,049 / 2,049` (`0` failed)**.
+> - **Counted-Loop Rotation for AVX2 Auto-Vectorization (`patches/apply_backend_patch.py`):** Added general `rotate_counted_loops` (reusing FTLC's `rotate_loop()`) + `eliminate_dead_code(f)` before `count_up_loops` in `pipeline.cpp`, turning top-tested Rust `for i in 0..N` loops into bottom-tested self-loops for `LanesVectorizer`. Unlocked full AVX2 emission in `png::filter::filter_internal` (`16` `vp*` ops + `77` `vmovdqu %ymm`, `0` `%zmm`), cutting `png` **`51.48 → 45.66 ms` (`−11.3%`)** and lifting `ripgrep` **`90.1%`**, `ruff` **`84.7%`**, `wasmi` **`84.0%`**, and `resvg/image` **`37.9%`**.
+> - **Opt-In Fork-Isolated Parallel Multi-CGU Compilation (`FTLC_CGU_JOBS=N`):** Added `ftlc_mod_compile_to_fd` (raw Linux x86-64 `SYS_write` syscall wire format) + `Module::spawn_forked_compile` (`ForkedCguJob` over temp-file FDs with double-`waitpid` guard), preserving `DT_NEEDED == 0` and `%fs: == 0`. Defaults to `1` (opt-in) because Cargo already saturates multicore with parallel `rustc` processes (`ripgrep` debug: `3.08s` wall / `4.16s` sys at `1` vs `3.84s` / `11.73s` sys at `4`). Also added `FTLC_MAX_MERGE_ITEMS` (default `20000`).
 
 > **What Changed in `v0.3.0`:**
 > - **Aliasing, `#[non_null]`, & Cold-Block Metadata:** Lowered `rustc` `ArgAttribute::NoAlias`, `NonNull`-gated `pointee_size`, `sret_size`, `inbounds` index arithmetic, shared cold trap blocks, and `Block::cold` metadata into FTLC IR (`capi/ftlc_backend_capi.{h,cpp}`, `abi.rs`, `mir_lower.rs`).
@@ -85,7 +90,7 @@ git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.3.0)
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.3.1)
 cargo +nightly build --release --workspace
 ```
 
@@ -123,10 +128,10 @@ bash scripts/run_ruff_fd_shootout.sh
 
 ---
 
-## Current Limitations & Roadmap (`v0.3.0`)
+## Current Limitations & Roadmap (`v0.3.1`)
 
 - **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with `-C panic=abort` (handled automatically by `cargo ftlc`). Note: doctests require `panic=unwind` and are skipped when testing with `--lib --tests`.
-- **Single-Threaded per `rustc` Process:** The self-hosted `0 %fs:` `libftlc_backend.so` disables internal multi-threading (`Ftl::set_jobs(1)`) and keeps `ftlc_sys::Module` `!Send + !Sync`. Cargo still parallelizes cleanly across crates via separate `rustc` processes.
+- **Single-Threaded Default per `rustc` Process (`FTLC_CGU_JOBS` Opt-In):** The self-hosted `0 %fs:` `libftlc_backend.so` keeps `Ftl::set_jobs(1)` and `ftlc_sys::Module` `!Send + !Sync`. Opt-in `fork()`-isolated multi-CGU compilation is available via `FTLC_CGU_JOBS=N` (default `1`, since Cargo already parallelizes across crates via separate `rustc` processes).
 - **No Fat LTO:** Set `CARGO_PROFILE_RELEASE_LTO=off` (handled automatically by `cargo ftlc`) for workspaces specifying `lto = true`/`"fat"` (`thin_lto_supported` is disabled automatically).
 - **No Unwinding / DWARF Debuginfo:** `panic=unwind` (`.eh_frame`) and DWARF debug info are not yet emitted.
 - **Inline Assembly Policy:** Supports `syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, and compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.

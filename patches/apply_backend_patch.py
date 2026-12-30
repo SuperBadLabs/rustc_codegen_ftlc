@@ -1168,4 +1168,93 @@ patch(
     st.push_back({f.blocks[0], 0, nullptr});""",
 )
 
+# 18. v0.3.1: general counted-loop rotation reusing FTLC's existing rotate_loop()
+#     so top-tested Rust `for i in 0..N` loops become bottom-tested self-loops for LanesVectorizer.
+patch(
+    "src/ir/passes.h",
+    "bool eliminate_tail_recursion(Function& f);\n",
+    "bool eliminate_tail_recursion(Function& f);\nbool rotate_counted_loops(Function& f);\n",
+)
+patch(
+    "src/ir/tailrec.cpp",
+    """bool eliminate_tail_recursion(Function& f) {""",
+    """bool rotate_counted_loops(Function& f) {
+    bool changed = false;
+    compute_rpo(f);
+    compute_dominators(f);
+    const usize nb = f.blocks.size();
+    for (usize bi = 0; bi < nb; ++bi) {
+        Block* h = f.blocks[bi];
+        if (h->preds.size() != 2 || h->succs.size() != 2) continue;
+        Inst* term = h->terminator();
+        if (!term || term->op != Op::CondBr) continue;
+        bool d0 = dominates(h, h->preds[0]);
+        bool d1 = dominates(h, h->preds[1]);
+        if (d0 == d1) continue;
+        Block* l = d0 ? h->preds[0] : h->preds[1];
+        if (l == h || l->succs.size() != 1 || l->succs[0] != h) continue;
+        if (!l->terminator() || l->terminator()->op != Op::Br) continue;
+        bool s0_dom = (h->succs[0]->rpo > h->rpo) && dominates(h->succs[0], l);
+        bool s1_dom = (h->succs[1]->rpo > h->rpo) && dominates(h->succs[1], l);
+        if (s0_dom == s1_dom) continue;
+        int body_side = s0_dom ? 0 : 1;
+        Block* body = h->succs[body_side];
+        Block* exit_b = h->succs[1 - body_side];
+        if (body == h || exit_b == h || body == exit_b) continue;
+        if (body->preds.size() != 1 || body->count_leading(Op::Phi) != 0) continue;
+        if (body->insts.size() > 120) continue;
+        // Pre-check rotate_loop's header guard before modifying CFG edges.
+        usize work = 0;
+        bool hdr_ok = true;
+        for (const Inst* i : h->insts) {
+            if (i == term || (i->ops.empty() && is_pure(i->op))) continue;
+            if (i->op != Op::Phi && (!is_int_alu(i->op) || ++work > 4)) {
+                hdr_ok = false;
+                break;
+            }
+        }
+        if (!hdr_ok) continue;
+        // Normalize h->preds[0] = pre, h->preds[1] = latch (rotate_loop precondition).
+        if (d0) {
+            Block* p0 = h->preds[0];
+            Block* p1 = h->preds[1];
+            h->preds = {p1, p0};
+            for (Inst* phi : h->phis()) {
+                if (phi->ops.size() == 2) std::swap(phi->ops[0], phi->ops[1]);
+            }
+        }
+        // If exit_b is shared or has phis, split h -> exit_b with an empty stub block.
+        if (exit_b->preds.size() != 1 || exit_b->count_leading(Op::Phi) != 0) {
+            Block* stub = f.new_block();
+            IRBuilder(f, stub).make(Op::Br, Ty::None);
+            stub->preds = {h};
+            stub->succs = {exit_b};
+            h->succs.set(usize(1 - body_side), stub);
+            exit_b->preds.replace(h, stub);
+        }
+        rotate_loop(f, h);
+        if (h->preds.size() == 1) {
+            changed = true;
+            compute_rpo(f);
+            compute_dominators(f);
+        }
+    }
+    return changed;
+}
+
+bool eliminate_tail_recursion(Function& f) {""",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    """        if (GATED(loops, count_up_loops(f))) {""",
+    """        if (m.object_mode && GATED(loops, rotate_counted_loops(f))) {
+            simplify(f);
+            fold_constant_branches(f);
+            simplify_cfg(f);
+            eliminate_dead_code(f);
+            checked_dominance(f, "rotate");
+        }
+        if (GATED(loops, count_up_loops(f))) {""",
+)
+
 print("All FTLC object-mode backend patches applied cleanly!")

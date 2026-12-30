@@ -290,6 +290,7 @@ void ftlc_emit_unreachable(FtlcFn* f, FtlcBlock* b);
 
 /* Compile & extract raw object buffers */
 int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out);
+int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd);
 void ftlc_obj_result_free(FtlcObjResult* res);
 
 #ifdef __cplusplus

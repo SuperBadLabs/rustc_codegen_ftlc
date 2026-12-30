@@ -98,16 +98,30 @@ impl CodegenBackend for FtlcCodegenBackend {
 
         let mut compiled_modules = Vec::with_capacity(cgus.len());
         let total_items: usize = cgus.iter().map(|c| c.items().len()).sum();
-        let merge_cgus = opt_level >= 2 && tcx.sess.opts.incremental.is_none() && cgus.len() > 1 && total_items <= 20000;
+        let max_merge_items: usize = std::env::var("FTLC_MAX_MERGE_ITEMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20000);
+        let merge_cgus = opt_level >= 2 && tcx.sess.opts.incremental.is_none() && cgus.len() > 1 && total_items <= max_merge_items;
+        // Default to 1 (Cargo already parallelizes across crates); opt-in to fork() pool via FTLC_CGU_JOBS=N.
+        let max_cgu_workers: usize = std::env::var("FTLC_CGU_JOBS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .max(1);
+        let use_fork_pool = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && !merge_cgus
+            && cgus.len() > 1
+            && max_cgu_workers > 1
+            && !dump_ir;
         let cpu = self.target_cpu(tcx.sess);
         let enable_avx2 = cpu != "x86-64";
 
-        // Keep all calls into the self-hosted `0 %fs:` libftlc_backend.so on rustc's main thread.
-        let compile_items = |cgu_name: String,
-                             items: Vec<(MonoItem<'tcx>, u8, bool)>,
-                             entry_cgu: Option<&CodegenUnit<'tcx>>,
-                             force_entry: bool|
-         -> CompiledModule {
+        // Lower MIR -> FTLC IR on rustc's main thread (self-hosted `0 %fs:` libftlc_backend.so).
+        let lower_items = |items: Vec<(MonoItem<'tcx>, u8, bool)>,
+                           entry_cgu: Option<&CodegenUnit<'tcx>>,
+                           force_entry: bool|
+         -> CodegenCx<'tcx> {
             let mut cx = CodegenCx::new(tcx);
             if enable_avx2 {
                 cx.ftlc.set_isa(true, true, true);
@@ -154,7 +168,26 @@ impl CodegenBackend for FtlcCodegenBackend {
             if dump_ir {
                 cx.ftlc.dump_ir();
             }
+            cx
+        };
 
+        let make_module = |cgu_name: String, obj_path: PathBuf| CompiledModule {
+            name: cgu_name,
+            kind: ModuleKind::Regular,
+            object: Some(obj_path),
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            global_asm_object: None,
+        };
+
+        let compile_items = |cgu_name: String,
+                             items: Vec<(MonoItem<'tcx>, u8, bool)>,
+                             entry_cgu: Option<&CodegenUnit<'tcx>>,
+                             force_entry: bool|
+         -> CompiledModule {
+            let mut cx = lower_items(items, entry_cgu, force_entry);
             let elf_bytes = cx
                 .ftlc
                 .compile_to_elf_object(opt_level)
@@ -163,17 +196,7 @@ impl CodegenBackend for FtlcCodegenBackend {
             let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
             std::fs::write(&obj_path, &elf_bytes)
                 .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
-
-            CompiledModule {
-                name: cgu_name,
-                kind: ModuleKind::Regular,
-                object: Some(obj_path),
-                dwarf_object: None,
-                bytecode: None,
-                assembly: None,
-                llvm_ir: None,
-                global_asm_object: None,
-            }
+            make_module(cgu_name, obj_path)
         };
 
         let linkage_to_flags = |linkage: Linkage| -> (u8, bool) {
@@ -216,6 +239,52 @@ impl CodegenBackend for FtlcCodegenBackend {
             }
             let cgu_name = cgus[0].name().as_str().to_string();
             compiled_modules.push(compile_items(cgu_name, merged, None, true));
+        } else if use_fork_pool {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let mut active: Vec<(String, PathBuf, ftlc_sys::ForkedCguJob)> = Vec::new();
+                let finish_one = |(name, obj_path, job): (String, PathBuf, ftlc_sys::ForkedCguJob)| -> CompiledModule {
+                    let elf_bytes = job
+                        .finish()
+                        .unwrap_or_else(|e| panic!("FTLC worker failed for CGU {name}: {e}"));
+                    std::fs::write(&obj_path, &elf_bytes)
+                        .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
+                    make_module(name, obj_path)
+                };
+                for cgu in cgus {
+                    let cgu_name = cgu.name().as_str().to_string();
+                    let items: Vec<(MonoItem<'tcx>, u8, bool)> = cgu
+                        .items_in_deterministic_order(tcx)
+                        .into_iter()
+                        .map(|(mi, data)| {
+                            let (ek, exp) = linkage_to_flags(data.linkage);
+                            (mi, ek, exp)
+                        })
+                        .collect();
+                    let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
+                    let tmp_path = obj_path.with_extension("ftlc_tmp");
+                    let cx = lower_items(items, Some(cgu), false);
+                    let job = cx
+                        .ftlc
+                        .spawn_forked_compile(opt_level, tmp_path)
+                        .unwrap_or_else(|e| panic!("FTLC fork failed for CGU {cgu_name}: {e}"));
+                    active.push((cgu_name, obj_path, job));
+                    while active.len() >= max_cgu_workers {
+                        let done_idx = active
+                            .iter_mut()
+                            .position(|(_, _, j)| j.try_reap());
+                        if let Some(idx) = done_idx {
+                            compiled_modules.push(finish_one(active.remove(idx)));
+                        } else {
+                            // Wait on oldest worker (FIFO) to avoid busy spinning.
+                            compiled_modules.push(finish_one(active.remove(0)));
+                        }
+                    }
+                }
+                for entry in active.drain(..) {
+                    compiled_modules.push(finish_one(entry));
+                }
+            }
         } else {
             for cgu in cgus {
                 let cgu_name = cgu.name().as_str().to_string();

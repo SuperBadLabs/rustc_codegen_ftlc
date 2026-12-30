@@ -311,6 +311,7 @@ pub struct FtlcApi {
     pub emit_ret2: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, *mut FtlcInst, *mut FtlcInst),
     pub emit_unreachable: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock),
     pub mod_compile: unsafe extern "C" fn(*mut FtlcMod, c_int, *mut FtlcObjResult) -> c_int,
+    pub mod_compile_to_fd: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int) -> c_int,
     pub obj_result_free: unsafe extern "C" fn(*mut FtlcObjResult),
 }
 
@@ -410,6 +411,7 @@ impl FtlcApi {
                 emit_ret2: sym!(b"ftlc_emit_ret2\0"),
                 emit_unreachable: sym!(b"ftlc_emit_unreachable\0"),
                 mod_compile: sym!(b"ftlc_mod_compile\0"),
+                mod_compile_to_fd: sym!(b"ftlc_mod_compile_to_fd\0"),
                 obj_result_free: sym!(b"ftlc_obj_result_free\0"),
                 _lib: lib,
             })
@@ -603,6 +605,380 @@ impl Module {
         unsafe { (self.api.obj_result_free)(&mut res) };
         bytes
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn spawn_forked_compile(self, opt_level: i32, tmp_path: PathBuf) -> Result<ForkedCguJob, String> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating worker temp file {}: {e}", tmp_path.display()))?;
+        let fd = file.as_raw_fd();
+        let api = self.api;
+        let raw = self.raw;
+        let pid = unsafe { os_fork() };
+        if pid < 0 {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("fork() failed for parallel CGU worker".to_string());
+        }
+        if pid == 0 {
+            unsafe {
+                let rc = (api.mod_compile_to_fd)(raw, opt_level, fd);
+                os__exit(if rc == 0 { 0 } else { 1 });
+            }
+        }
+        // Parent drops its COW copy of the FTLC module immediately to free memory.
+        drop(self);
+        Ok(ForkedCguJob { pid, file, tmp_path, reaped_status: None })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" {
+    #[link_name = "fork"]
+    fn os_fork() -> c_int;
+    #[link_name = "waitpid"]
+    fn os_waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    #[link_name = "_exit"]
+    fn os__exit(status: c_int) -> !;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub struct ForkedCguJob {
+    pid: c_int,
+    file: std::fs::File,
+    tmp_path: PathBuf,
+    reaped_status: Option<c_int>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ForkedCguJob {
+    #[allow(dead_code)]
+    pub fn pid(&self) -> c_int {
+        self.pid
+    }
+
+    pub fn try_reap(&mut self) -> bool {
+        if self.reaped_status.is_some() {
+            return true;
+        }
+        let mut status: c_int = 0;
+        let r = unsafe { os_waitpid(self.pid, &mut status, 1 /* WNOHANG */) };
+        if r == self.pid {
+            self.reaped_status = Some(status);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let status = match self.reaped_status {
+            Some(s) => s,
+            None => {
+                let mut s: c_int = 0;
+                let waited = unsafe { os_waitpid(self.pid, &mut s, 0) };
+                if waited < 0 {
+                    let _ = std::fs::remove_file(&self.tmp_path);
+                    return Err(format!("waitpid({}) failed", self.pid));
+                }
+                s
+            }
+        };
+        let res = (|| {
+            // WIFEXITED(s): (s & 0x7f) == 0, WEXITSTATUS(s): (s >> 8) & 0xff
+            if (status & 0x7f) != 0 || ((status >> 8) & 0xff) != 0 {
+                return Err(format!("forked FTLC worker {} failed (status={status:#x})", self.pid));
+            }
+            self.file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek failed: {e}"))?;
+            let mut buf = Vec::new();
+            self.file
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read failed: {e}"))?;
+            deserialize_and_write_elf(&buf)
+        })();
+        drop(self.file);
+        let _ = std::fs::remove_file(&self.tmp_path);
+        res
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let need = |p: &mut usize, n: usize| -> Result<&[u8], String> {
+        let end = p.checked_add(n).ok_or("stream overflow")?;
+        if end > buf.len() {
+            return Err("truncated FTLC worker stream".to_string());
+        }
+        let s = &buf[*p..end];
+        *p = end;
+        Ok(s)
+    };
+    let read_u8 = |p: &mut usize| Ok::<u8, String>(need(p, 1)?[0]);
+    let read_u32 = |p: &mut usize| {
+        let b = need(p, 4)?;
+        Ok::<u32, String>(u32::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let read_i32 = |p: &mut usize| {
+        let b = need(p, 4)?;
+        Ok::<i32, String>(i32::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let read_u64 = |p: &mut usize| {
+        let b = need(p, 8)?;
+        Ok::<u64, String>(u64::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let read_i64 = |p: &mut usize| {
+        let b = need(p, 8)?;
+        Ok::<i64, String>(i64::from_ne_bytes(b.try_into().unwrap()))
+    };
+    let read_cstr = |p: &mut usize, pool: &mut Vec<CString>| -> Result<usize, String> {
+        let len = read_u32(p)? as usize;
+        let bytes = need(p, len)?;
+        let cs = CString::new(bytes).map_err(|_| "NUL in symbol string".to_string())?;
+        let idx = pool.len();
+        pool.push(cs);
+        Ok(idx)
+    };
+    let read_opt_cstr = |p: &mut usize, pool: &mut Vec<CString>| -> Result<Option<usize>, String> {
+        if read_u8(p)? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(read_cstr(p, pool)?))
+        }
+    };
+
+    let magic = read_u32(&mut pos)?;
+    if magic != 0x46544C31u32 {
+        return Err(format!("bad FTLC worker stream magic: {magic:#x}"));
+    }
+    let code_align = read_u32(&mut pos)?;
+    let code_size = read_u64(&mut pos)? as usize;
+    let n_funcs = read_u64(&mut pos)? as usize;
+    let n_globals = read_u64(&mut pos)? as usize;
+    let n_strings = read_u64(&mut pos)? as usize;
+    let n_relocs = read_u64(&mut pos)? as usize;
+    let code_slice = need(&mut pos, code_size)?;
+
+    let mut cstrs: Vec<CString> = Vec::new();
+    struct OwnedFunc {
+        offset: u64,
+        size: u64,
+        span_offset: u64,
+        entry_offset: u32,
+        align: u32,
+        fold_target: i32,
+        exported: u8,
+        is_used: u8,
+        name: usize,
+        link_section: Option<usize>,
+    }
+    let mut ofuncs = Vec::with_capacity(n_funcs);
+    for _ in 0..n_funcs {
+        ofuncs.push(OwnedFunc {
+            offset: read_u64(&mut pos)?,
+            size: read_u64(&mut pos)?,
+            span_offset: read_u64(&mut pos)?,
+            entry_offset: read_u32(&mut pos)?,
+            align: read_u32(&mut pos)?,
+            fold_target: read_i32(&mut pos)?,
+            exported: read_u8(&mut pos)?,
+            is_used: read_u8(&mut pos)?,
+            name: read_cstr(&mut pos, &mut cstrs)?,
+            link_section: read_opt_cstr(&mut pos, &mut cstrs)?,
+        });
+    }
+
+    struct OwnedGRel {
+        offset: u32,
+        target_kind: u8,
+        target_index: i32,
+        addend: i64,
+        target_name: Option<usize>,
+    }
+    struct OwnedGlobal<'a> {
+        size: u32,
+        align: u32,
+        is_ro: u8,
+        is_zero: u8,
+        is_tls: u8,
+        exported: u8,
+        is_extern: u8,
+        is_used: u8,
+        is_func_ref: u8,
+        func_ref_extern: u8,
+        data: &'a [u8],
+        name: usize,
+        link_section: Option<usize>,
+        func_ref_name: Option<usize>,
+        relocs: Vec<OwnedGRel>,
+    }
+    let mut oglobals = Vec::with_capacity(n_globals);
+    for _ in 0..n_globals {
+        let size = read_u32(&mut pos)?;
+        let align = read_u32(&mut pos)?;
+        let is_ro = read_u8(&mut pos)?;
+        let is_zero = read_u8(&mut pos)?;
+        let is_tls = read_u8(&mut pos)?;
+        let exported = read_u8(&mut pos)?;
+        let is_extern = read_u8(&mut pos)?;
+        let is_used = read_u8(&mut pos)?;
+        let is_func_ref = read_u8(&mut pos)?;
+        let func_ref_extern = read_u8(&mut pos)?;
+        let dlen = read_u32(&mut pos)? as usize;
+        let data = need(&mut pos, dlen)?;
+        let name = read_cstr(&mut pos, &mut cstrs)?;
+        let link_section = read_opt_cstr(&mut pos, &mut cstrs)?;
+        let func_ref_name = read_opt_cstr(&mut pos, &mut cstrs)?;
+        let nr = read_u32(&mut pos)? as usize;
+        let mut grels = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            grels.push(OwnedGRel {
+                offset: read_u32(&mut pos)?,
+                target_kind: read_u8(&mut pos)?,
+                target_index: read_i32(&mut pos)?,
+                addend: read_i64(&mut pos)?,
+                target_name: read_opt_cstr(&mut pos, &mut cstrs)?,
+            });
+        }
+        oglobals.push(OwnedGlobal {
+            size,
+            align,
+            is_ro,
+            is_zero,
+            is_tls,
+            exported,
+            is_extern,
+            is_used,
+            is_func_ref,
+            func_ref_extern,
+            data,
+            name,
+            link_section,
+            func_ref_name,
+            relocs: grels,
+        });
+    }
+
+    let mut strings = Vec::with_capacity(n_strings);
+    for _ in 0..n_strings {
+        let size = read_u32(&mut pos)?;
+        let data = need(&mut pos, size as usize)?;
+        strings.push(FtlcStringSym {
+            data: if data.is_empty() { std::ptr::null() } else { data.as_ptr() },
+            size,
+        });
+    }
+
+    struct OwnedRel {
+        offset: u32,
+        kind: u8,
+        target_kind: u8,
+        target_index: i32,
+        addend: i64,
+        target_name: Option<usize>,
+    }
+    let mut orels = Vec::with_capacity(n_relocs);
+    for _ in 0..n_relocs {
+        orels.push(OwnedRel {
+            offset: read_u32(&mut pos)?,
+            kind: read_u8(&mut pos)?,
+            target_kind: read_u8(&mut pos)?,
+            target_index: read_i32(&mut pos)?,
+            addend: read_i64(&mut pos)?,
+            target_name: read_opt_cstr(&mut pos, &mut cstrs)?,
+        });
+    }
+
+    let cptr = |opt: Option<usize>| -> *const c_char {
+        opt.map_or(std::ptr::null(), |i| cstrs[i].as_ptr())
+    };
+    let funcs: Vec<FtlcFuncSym> = ofuncs
+        .iter()
+        .map(|f| FtlcFuncSym {
+            name: cstrs[f.name].as_ptr(),
+            link_section: cptr(f.link_section),
+            offset: f.offset,
+            size: f.size,
+            span_offset: f.span_offset,
+            entry_offset: f.entry_offset,
+            align: f.align,
+            fold_target: f.fold_target,
+            exported: f.exported,
+            is_used: f.is_used,
+        })
+        .collect();
+    let glob_rel_vecs: Vec<Vec<FtlcGlobalReloc>> = oglobals
+        .iter()
+        .map(|g| {
+            g.relocs
+                .iter()
+                .map(|r| FtlcGlobalReloc {
+                    offset: r.offset,
+                    target_kind: r.target_kind,
+                    target_index: r.target_index,
+                    target_name: cptr(r.target_name),
+                    addend: r.addend,
+                })
+                .collect()
+        })
+        .collect();
+    let globals: Vec<FtlcGlobalSym> = oglobals
+        .iter()
+        .zip(glob_rel_vecs.iter())
+        .map(|(g, rs)| FtlcGlobalSym {
+            name: cstrs[g.name].as_ptr(),
+            link_section: cptr(g.link_section),
+            data: if g.data.is_empty() { std::ptr::null() } else { g.data.as_ptr() },
+            size: g.size,
+            align: g.align,
+            is_ro: g.is_ro,
+            is_zero: g.is_zero,
+            is_tls: g.is_tls,
+            exported: g.exported,
+            is_extern: g.is_extern,
+            is_used: g.is_used,
+            is_func_ref: g.is_func_ref,
+            func_ref_name: cptr(g.func_ref_name),
+            func_ref_extern: g.func_ref_extern,
+            relocs: if rs.is_empty() { std::ptr::null() } else { rs.as_ptr() },
+            n_relocs: rs.len() as u32,
+        })
+        .collect();
+    let relocs: Vec<FtlcCodeReloc> = orels
+        .iter()
+        .map(|r| FtlcCodeReloc {
+            offset: r.offset,
+            kind: r.kind,
+            target_kind: r.target_kind,
+            target_index: r.target_index,
+            target_name: cptr(r.target_name),
+            addend: r.addend,
+        })
+        .collect();
+
+    let res = FtlcObjResult {
+        code: if code_slice.is_empty() { std::ptr::null() } else { code_slice.as_ptr() },
+        code_size,
+        code_align,
+        funcs: if funcs.is_empty() { std::ptr::null() } else { funcs.as_ptr() },
+        n_funcs: funcs.len(),
+        globals: if globals.is_empty() { std::ptr::null() } else { globals.as_ptr() },
+        n_globals: globals.len(),
+        strings: if strings.is_empty() { std::ptr::null() } else { strings.as_ptr() },
+        n_strings: strings.len(),
+        relocs: if relocs.is_empty() { std::ptr::null() } else { relocs.as_ptr() },
+        n_relocs: relocs.len(),
+        internal_handle: std::ptr::null_mut(),
+    };
+    obj_writer::write_elf_object(&res)
 }
 
 impl Drop for Module {

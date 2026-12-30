@@ -1135,4 +1135,117 @@ void ftlc_obj_result_free(FtlcObjResult* res) {
     }
 }
 
+namespace {
+bool raw_write_all(int fd, const void* buf, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t rem = len;
+    while (rem > 0) {
+        long ret;
+#if defined(__linux__) && defined(__x86_64__)
+        asm volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(1L), "D"(long(fd)), "S"(p), "d"(long(rem))
+                     : "rcx", "r11", "memory");
+        if (ret == -4) continue; // EINTR
+#else
+        return false;
+#endif
+        if (ret <= 0) return false;
+        p += size_t(ret);
+        rem -= size_t(ret);
+    }
+    return true;
+}
+
+template <typename T>
+bool write_val(int fd, T v) {
+    return raw_write_all(fd, &v, sizeof(T));
+}
+
+bool write_cstr(int fd, const char* s) {
+    uint32_t n = s ? uint32_t(std::strlen(s)) : 0u;
+    if (!write_val<uint32_t>(fd, n)) return false;
+    return n == 0 || raw_write_all(fd, s, n);
+}
+
+bool write_opt_cstr(int fd, const char* s) {
+    uint8_t present = s ? 1u : 0u;
+    if (!write_val<uint8_t>(fd, present)) return false;
+    return !present || write_cstr(fd, s);
+}
+} // namespace
+
+int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd) {
+    FtlcObjResult res{};
+    int rc = ftlc_mod_compile(m, opt_level, &res);
+    if (rc != 0) return rc;
+    bool ok = true;
+    uint32_t magic = 0x46544C31u; // "FTL1"
+    ok = ok && write_val<uint32_t>(fd, magic);
+    ok = ok && write_val<uint32_t>(fd, res.code_align);
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.code_size));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_funcs));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_globals));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_strings));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_relocs));
+    if (ok && res.code_size > 0) ok = raw_write_all(fd, res.code, res.code_size);
+    for (size_t i = 0; ok && i < res.n_funcs; ++i) {
+        const FtlcFuncSym& f = res.funcs[i];
+        ok = ok && write_val<uint64_t>(fd, f.offset);
+        ok = ok && write_val<uint64_t>(fd, f.size);
+        ok = ok && write_val<uint64_t>(fd, f.span_offset);
+        ok = ok && write_val<uint32_t>(fd, f.entry_offset);
+        ok = ok && write_val<uint32_t>(fd, f.align);
+        ok = ok && write_val<int32_t>(fd, f.fold_target);
+        ok = ok && write_val<uint8_t>(fd, f.exported);
+        ok = ok && write_val<uint8_t>(fd, f.is_used);
+        ok = ok && write_cstr(fd, f.name);
+        ok = ok && write_opt_cstr(fd, f.link_section);
+    }
+    for (size_t i = 0; ok && i < res.n_globals; ++i) {
+        const FtlcGlobalSym& g = res.globals[i];
+        uint32_t dlen = (!g.is_zero && !g.is_extern && g.data) ? g.size : 0u;
+        ok = ok && write_val<uint32_t>(fd, g.size);
+        ok = ok && write_val<uint32_t>(fd, g.align);
+        ok = ok && write_val<uint8_t>(fd, g.is_ro);
+        ok = ok && write_val<uint8_t>(fd, g.is_zero);
+        ok = ok && write_val<uint8_t>(fd, g.is_tls);
+        ok = ok && write_val<uint8_t>(fd, g.exported);
+        ok = ok && write_val<uint8_t>(fd, g.is_extern);
+        ok = ok && write_val<uint8_t>(fd, g.is_used);
+        ok = ok && write_val<uint8_t>(fd, g.is_func_ref);
+        ok = ok && write_val<uint8_t>(fd, g.func_ref_extern);
+        ok = ok && write_val<uint32_t>(fd, dlen);
+        if (ok && dlen > 0) ok = raw_write_all(fd, g.data, dlen);
+        ok = ok && write_cstr(fd, g.name);
+        ok = ok && write_opt_cstr(fd, g.link_section);
+        ok = ok && write_opt_cstr(fd, g.func_ref_name);
+        ok = ok && write_val<uint32_t>(fd, g.n_relocs);
+        for (uint32_t j = 0; ok && j < g.n_relocs; ++j) {
+            const FtlcGlobalReloc& gr = g.relocs[j];
+            ok = ok && write_val<uint32_t>(fd, gr.offset);
+            ok = ok && write_val<uint8_t>(fd, gr.target_kind);
+            ok = ok && write_val<int32_t>(fd, gr.target_index);
+            ok = ok && write_val<int64_t>(fd, gr.addend);
+            ok = ok && write_opt_cstr(fd, gr.target_name);
+        }
+    }
+    for (size_t i = 0; ok && i < res.n_strings; ++i) {
+        const FtlcStringSym& s = res.strings[i];
+        ok = ok && write_val<uint32_t>(fd, s.size);
+        if (ok && s.size > 0) ok = raw_write_all(fd, s.data, s.size);
+    }
+    for (size_t i = 0; ok && i < res.n_relocs; ++i) {
+        const FtlcCodeReloc& cr = res.relocs[i];
+        ok = ok && write_val<uint32_t>(fd, cr.offset);
+        ok = ok && write_val<uint8_t>(fd, cr.kind);
+        ok = ok && write_val<uint8_t>(fd, cr.target_kind);
+        ok = ok && write_val<int32_t>(fd, cr.target_index);
+        ok = ok && write_val<int64_t>(fd, cr.addend);
+        ok = ok && write_opt_cstr(fd, cr.target_name);
+    }
+    ftlc_obj_result_free(&res);
+    return ok ? 0 : -1;
+}
+
 } // extern "C"

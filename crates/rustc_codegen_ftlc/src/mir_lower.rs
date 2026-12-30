@@ -275,7 +275,7 @@ impl<'tcx> CodegenCx<'tcx> {
                     _ => None,
                 }
             }
-            Operand::RuntimeChecks(_) => Some(0),
+            Operand::RuntimeChecks(checks) => Some(u128::from(checks.value(self.tcx.sess))),
             _ => None,
         }
     }
@@ -1443,9 +1443,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 };
                 (val, layout)
             }
-            Operand::RuntimeChecks(_) => {
+            Operand::RuntimeChecks(checks) => {
                 let l = self.cx.layout_of(self.cx.tcx.types.bool);
-                (Val::Scalar(self.emit_const(FtlcTy::I32, 0), FtlcTy::I32), l)
+                let v = i64::from(checks.value(self.cx.tcx.sess));
+                (Val::Scalar(self.emit_const(FtlcTy::I32, v), FtlcTy::I32), l)
             }
         }
     }
