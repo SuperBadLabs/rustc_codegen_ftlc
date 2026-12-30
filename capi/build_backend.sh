@@ -43,6 +43,44 @@ supports_shared() {
     return 1
 }
 
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+echo "==> Applying minimal object-mode backend patch to $FTLC_DIR"
+git -C "$FTLC_DIR" checkout -- .
+python3 "$ROOT/patches/apply_backend_patch.py" "$FTLC_DIR"
+
+if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
+    CXX_BIN="${CXX:-clang++}"
+    echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
+    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC \
+        -DFTL_ARCH_A64 -DFTL_OS_MACOS -D__ftl_host_os__=1 \
+        -install_name @rpath/libftlc_backend.dylib \
+        -I"$FTLC_DIR/src" \
+        -I"$ROOT/capi" \
+        "$ROOT/capi/ftlc_backend_unity.cpp" \
+        -o "$OUT_DIR/libftlc_backend.dylib"
+    ls -lh "$OUT_DIR/libftlc_backend.dylib"
+    file "$OUT_DIR/libftlc_backend.dylib"
+    echo "==> Done!"
+    exit 0
+fi
+
+if [[ "$OS" == "Linux" && "$ARCH" == "aarch64" ]]; then
+    CXX_BIN="${CXX:-g++}"
+    echo "==> Building $OUT_DIR/libftlc_backend.so (aarch64 Linux) with $CXX_BIN (-O3 -shared)"
+    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC \
+        -DFTL_ARCH_A64 -DFTL_OS_LINUX \
+        -I"$FTLC_DIR/src" \
+        -I"$ROOT/capi" \
+        "$ROOT/capi/ftlc_backend_unity.cpp" \
+        -o "$OUT_DIR/libftlc_backend.so"
+    ls -lh "$OUT_DIR/libftlc_backend.so"
+    file "$OUT_DIR/libftlc_backend.so"
+    echo "==> Done!"
+    exit 0
+fi
+
 FTLC_BIN_ABS="$(resolve_bin "$FTLC_BIN")"
 FTLC_SHARED_BIN_ABS="$(resolve_path "$FTLC_SHARED_BIN")"
 
@@ -67,16 +105,13 @@ else
         rm -rf build
     )
     git -C "$FTLC_DIR" checkout -- .
+    python3 "$ROOT/patches/apply_backend_patch.py" "$FTLC_DIR"
     if ! supports_shared "$FTLC_SHARED_BIN_ABS"; then
         echo "ERROR: bootstrapped $FTLC_SHARED_BIN_ABS failed -shared probe" >&2
         exit 1
     fi
     SHARED_FTLC="$FTLC_SHARED_BIN_ABS"
 fi
-
-echo "==> Applying minimal object-mode backend patch to $FTLC_DIR"
-git -C "$FTLC_DIR" checkout -- .
-python3 "$ROOT/patches/apply_backend_patch.py" "$FTLC_DIR"
 
 echo "==> Building $OUT_DIR/libftlc_backend.so with $SHARED_FTLC (-shared -O3)"
 "$SHARED_FTLC" -std=c++23 -O3 -shared \

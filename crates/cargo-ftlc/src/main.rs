@@ -3,8 +3,35 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DEFAULT_TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const DEFAULT_TARGET: &str = "aarch64-unknown-linux-gnu";
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
 const DEFAULT_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DEFAULT_CPU: &str = "apple-m1";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const DEFAULT_CPU: &str = "generic";
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
 const DEFAULT_CPU: &str = "x86-64-v3";
+
+#[cfg(target_os = "macos")]
+const CODEGEN_LIB: &str = "librustc_codegen_ftlc.dylib";
+#[cfg(not(target_os = "macos"))]
+const CODEGEN_LIB: &str = "librustc_codegen_ftlc.so";
+
+#[cfg(target_os = "macos")]
+const BACKEND_LIB: &str = "libftlc_backend.dylib";
+#[cfg(not(target_os = "macos"))]
+const BACKEND_LIB: &str = "libftlc_backend.so";
 
 fn find_artifact(env_var: &str, filename: &str, dev_rel_candidates: &[&str]) -> Option<PathBuf> {
     if let Ok(val) = env::var(env_var) {
@@ -77,18 +104,18 @@ fn main() -> ExitCode {
 
     let codegen_so = find_artifact(
         "FTLC_CODEGEN_SO",
-        "librustc_codegen_ftlc.so",
+        CODEGEN_LIB,
         &[
-            "../../target/release/librustc_codegen_ftlc.so",
-            "../../lib/librustc_codegen_ftlc.so",
+            &format!("../../target/release/{CODEGEN_LIB}"),
+            &format!("../../lib/{CODEGEN_LIB}"),
         ],
     );
     let backend_so = find_artifact(
         "FTLC_BACKEND_LIB",
-        "libftlc_backend.so",
+        BACKEND_LIB,
         &[
-            "../../build/libftlc_backend.so",
-            "../../lib/libftlc_backend.so",
+            &format!("../../build/{BACKEND_LIB}"),
+            &format!("../../lib/{BACKEND_LIB}"),
         ],
     );
 
@@ -120,8 +147,8 @@ fn main() -> ExitCode {
             println!("  cargo ftlc <build|run|test|bench|check|rustc> [CARGO_ARGS...]");
             println!();
             println!("Environment overrides:");
-            println!("  FTLC_CODEGEN_SO   Path to librustc_codegen_ftlc.so");
-            println!("  FTLC_BACKEND_LIB  Path to libftlc_backend.so");
+            println!("  FTLC_CODEGEN_SO   Path to {CODEGEN_LIB}");
+            println!("  FTLC_BACKEND_LIB  Path to {BACKEND_LIB}");
             println!("  FTLC_TOOLCHAIN    Rustup toolchain (default: nightly)");
             println!("  FTLC_TARGET_CPU   Default -C target-cpu (default: {DEFAULT_CPU})");
             return ExitCode::SUCCESS;
@@ -132,14 +159,14 @@ fn main() -> ExitCode {
     let codegen_so = match codegen_so {
         Some(p) => canonical_or_raw(p),
         None => {
-            eprintln!("cargo-ftlc: error: could not locate librustc_codegen_ftlc.so (set FTLC_CODEGEN_SO)");
+            eprintln!("cargo-ftlc: error: could not locate {CODEGEN_LIB} (set FTLC_CODEGEN_SO)");
             return ExitCode::FAILURE;
         }
     };
     let backend_so = match backend_so {
         Some(p) => canonical_or_raw(p),
         None => {
-            eprintln!("cargo-ftlc: error: could not locate libftlc_backend.so (set FTLC_BACKEND_LIB)");
+            eprintln!("cargo-ftlc: error: could not locate {BACKEND_LIB} (set FTLC_BACKEND_LIB)");
             return ExitCode::FAILURE;
         }
     };

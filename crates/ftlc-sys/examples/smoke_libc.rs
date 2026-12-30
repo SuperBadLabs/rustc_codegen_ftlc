@@ -82,7 +82,7 @@ fn build_smoke_module() -> Module {
 fn main() {
     for &opt in &[0, 3] {
         let mut m = build_smoke_module();
-        let elf = m.compile_to_elf_object(opt).expect("compile_to_elf_object failed");
+        let elf = m.compile_to_elf_object(opt, None).expect("compile_to_elf_object failed");
         let obj_path = format!("/tmp/ftlc_smoke_o{opt}.o");
         let bin_path = format!("/tmp/ftlc_smoke_o{opt}");
         std::fs::write(&obj_path, &elf).unwrap();

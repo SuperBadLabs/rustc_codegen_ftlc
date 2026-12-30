@@ -4,6 +4,9 @@
 #include "targets.h"
 #include "support/support.cpp"
 #include "ir/x86_vops.h"
+#if defined(FTL_ARCH_A64)
+#include "ir/neon_vops.h"
+#endif
 
 // IR optimizer & CFG passes (exact backend subset from src/unity.cpp, minus ir/lower.cpp)
 #include "ir/print.cpp"
@@ -13,6 +16,9 @@
 #include "ir/simplify.cpp"
 #include "ir/lvn.cpp"
 #include "ir/licm.cpp"
+#if defined(FTL_ARCH_A64)
+#include "arch/a64/loopcarry.cpp"
+#endif
 #include "ir/memory.cpp"
 #include "ir/builtins.cpp"
 #include "ir/branches.cpp"
@@ -50,9 +56,16 @@
 #include "ir/unswitch.cpp"
 #include "ir/profile.cpp"
 
-// Register allocator + x86-64 code generator
+// Register allocator + architecture code generator
+#if defined(FTL_ARCH_A64)
+#include "ir/target_ops.cpp"
+#endif
 #include "backend/regalloc.cpp"
+#if defined(FTL_ARCH_A64)
+#include "arch/a64/codegen.cpp"
+#else
 #include "arch/x64/codegen.cpp"
+#endif
 
 // Minimal stubs for symbols referenced by codegen.cpp when built without elf.cpp/rtmemo/facts
 namespace Ftl::Backend {
@@ -76,6 +89,12 @@ Vec<Pair<const char*, String>> dwarf_sections(
 namespace Ftl::IR::Facts {
 bool on = false;
 void optimized(const Module&, const Function&) {}
+void inlined(const Function&, const Function&, const Inst*) {}
+void not_inlined(const Function&, const Function&, const Inst*, const char*) {}
+void not_inlined(const Function&, const Function&, const Inst*, const SizeRefusal&) {}
+void loops_seen(const Function&) {}
+void vectorized(const Function&, const Block*, const char*) {}
+void not_vectorized(const Function&, const Block*, const char*, const char*, const Inst*) {}
 } // namespace Ftl::IR::Facts
 
 // C ABI wrapper

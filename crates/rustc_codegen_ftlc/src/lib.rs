@@ -45,6 +45,14 @@ struct OngoingFtlcCodegen {
     allocator_module: Option<CompiledModule>,
 }
 
+pub fn obj_format_for_session(sess: &Session) -> ftlc_sys::ObjFormat {
+    match (&sess.target.arch, &sess.target.os) {
+        (rustc_target::spec::Arch::AArch64, rustc_target::spec::Os::MacOs) => ftlc_sys::ObjFormat::MachOAArch64,
+        (rustc_target::spec::Arch::AArch64, _) => ftlc_sys::ObjFormat::ElfAArch64,
+        _ => ftlc_sys::ObjFormat::ElfX86_64,
+    }
+}
+
 fn opt_level_to_ftlc(opt: OptLevel) -> i32 {
     match opt {
         OptLevel::No => 0,
@@ -61,13 +69,30 @@ impl CodegenBackend for FtlcCodegenBackend {
 
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         let mut features = UnordSet::default();
-        for f in ["x87", "fxsr", "sse", "sse2"] {
-            features.insert(Symbol::intern(f));
-        }
-        let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or("x86-64");
-        if cpu != "x86-64" {
-            for f in ["sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "fma", "bmi1", "bmi2", "lzcnt"] {
+        if matches!(sess.target.arch, rustc_target::spec::Arch::AArch64) {
+            for f in ["neon", "fp-armv8"] {
                 features.insert(Symbol::intern(f));
+            }
+            let default_cpu = if matches!(sess.target.os, rustc_target::spec::Os::MacOs) {
+                "apple-m1"
+            } else {
+                "generic"
+            };
+            let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(default_cpu);
+            if cpu.starts_with("apple-") || matches!(sess.target.os, rustc_target::spec::Os::MacOs) {
+                for f in ["crc", "lse", "aes", "sha2", "rcpc", "dotprod", "fp16", "rdm", "sha3"] {
+                    features.insert(Symbol::intern(f));
+                }
+            }
+        } else {
+            for f in ["x87", "fxsr", "sse", "sse2"] {
+                features.insert(Symbol::intern(f));
+            }
+            let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or("x86-64");
+            if cpu != "x86-64" {
+                for f in ["sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "fma", "bmi1", "bmi2", "lzcnt"] {
+                    features.insert(Symbol::intern(f));
+                }
             }
         }
         (
@@ -87,7 +112,13 @@ impl CodegenBackend for FtlcCodegenBackend {
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
-        sess.opts.cg.target_cpu.clone().unwrap_or_else(|| "x86-64".to_string())
+        sess.opts.cg.target_cpu.clone().unwrap_or_else(|| {
+            match (&sess.target.arch, &sess.target.os) {
+                (rustc_target::spec::Arch::AArch64, rustc_target::spec::Os::MacOs) => "apple-m1".to_string(),
+                (rustc_target::spec::Arch::AArch64, _) => "generic".to_string(),
+                _ => "x86-64".to_string(),
+            }
+        })
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
@@ -116,7 +147,11 @@ impl CodegenBackend for FtlcCodegenBackend {
             && max_cgu_workers > 1
             && !dump_ir;
         let cpu = self.target_cpu(tcx.sess);
-        let enable_avx2 = cpu != "x86-64";
+        let obj_format = obj_format_for_session(tcx.sess);
+        let is_aarch64 = obj_format.is_aarch64();
+        let is_macos = matches!(tcx.sess.target.os, rustc_target::spec::Os::MacOs);
+        let enable_avx2 = !is_aarch64 && cpu != "x86-64";
+        let enable_lse = is_aarch64 && (is_macos || cpu.starts_with("apple-") || cpu == "native" || tcx.sess.opts.cg.target_feature.contains("+lse"));
         let emit_debug_lines = !matches!(tcx.sess.opts.debuginfo, DebugInfo::None);
         let unwind_enabled = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
         let emit_unwind_tables = unwind_enabled
@@ -139,7 +174,13 @@ impl CodegenBackend for FtlcCodegenBackend {
                            force_entry: bool|
          -> CodegenCx<'tcx> {
             let mut cx = CodegenCx::new(tcx, emit_debug_lines, unwind_enabled);
-            if enable_avx2 {
+            cx.is_aarch64 = is_aarch64;
+            cx.is_macos = is_macos;
+            cx.has_neon = is_aarch64;
+            if is_aarch64 {
+                cx.ftlc.set_a64_isa(enable_lse, enable_lse, enable_lse, is_macos);
+                cx.has_avx2 = false;
+            } else if enable_avx2 {
                 cx.ftlc.set_isa(true, true, true);
                 cx.has_avx2 = true;
             } else {
@@ -210,13 +251,13 @@ impl CodegenBackend for FtlcCodegenBackend {
          -> CompiledModule {
             let mut cx = lower_items(items, entry_cgu, force_entry);
             let debug_meta = cx.take_debug_meta();
-            let elf_bytes = cx
+            let obj_bytes = cx
                 .ftlc
-                .compile_to_elf_object(opt_level, debug_meta.as_ref())
+                .compile_to_object(opt_level, obj_format, debug_meta.as_ref())
                 .unwrap_or_else(|e| panic!("FTLC compile failed for CGU {cgu_name}: {e}"));
 
             let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
-            std::fs::write(&obj_path, &elf_bytes)
+            std::fs::write(&obj_path, &obj_bytes)
                 .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
             make_module(cgu_name, obj_path)
         };

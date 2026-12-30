@@ -1,6 +1,6 @@
 [package]
 name = "rustc_codegen_ftlc"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
@@ -8,7 +8,7 @@ crate-type = ["dylib"]
 
 [dependencies]
 ftlc-sys = { path = "../ftlc-sys" }
-object = { version = "0.36", default-features = false, features = ["write", "elf", "std"] }
+object = { version = "0.36", default-features = false, features = ["write", "elf", "macho", "std"] }
 
 [package.metadata.rust-analyzer]
 rustc_private = true

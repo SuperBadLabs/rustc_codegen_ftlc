@@ -117,11 +117,22 @@ enum FtlcAtomicOp {
 
 /* Extracted object-file records consumed by Rust `object` crate */
 enum FtlcRelocKind {
-    FTLC_RELOC_CALL_REL32   = 0, /* R_X86_64_PLT32 (addend -4) */
-    FTLC_RELOC_PC32         = 1, /* R_X86_64_PC32  (addend -4 + reloc.addend) */
-    FTLC_RELOC_GOTPCREL     = 2, /* R_X86_64_GOTPCREL (addend -4) */
-    FTLC_RELOC_ABS64        = 3, /* R_X86_64_64 */
-    FTLC_RELOC_GOTTPOFF     = 4, /* R_X86_64_GOTTPOFF (addend -4) */
+    FTLC_RELOC_CALL_REL32           = 0,  /* R_X86_64_PLT32 (addend -4) */
+    FTLC_RELOC_PC32                 = 1,  /* R_X86_64_PC32  (addend -4 + reloc.addend) */
+    FTLC_RELOC_GOTPCREL             = 2,  /* R_X86_64_GOTPCREL (addend -4) */
+    FTLC_RELOC_ABS64                = 3,  /* R_X86_64_64 */
+    FTLC_RELOC_GOTTPOFF             = 4,  /* R_X86_64_GOTTPOFF (addend -4) */
+    FTLC_RELOC_A64_CALL26           = 5,  /* bl/b 26-bit PC-rel */
+    FTLC_RELOC_A64_ADR_PAGE21       = 6,  /* adrp local data/rodata/string */
+    FTLC_RELOC_A64_ADD_LO12         = 7,  /* add/ldst lo12 page offset */
+    FTLC_RELOC_A64_GOT_PAGE21       = 8,  /* adrp GOT page */
+    FTLC_RELOC_A64_GOT_LO12         = 9,  /* ldr GOT lo12 */
+    FTLC_RELOC_A64_TLVP_PAGE21      = 10, /* macOS TLV adrp */
+    FTLC_RELOC_A64_TLVP_LO12        = 11, /* macOS TLV ldr */
+    FTLC_RELOC_A64_TLSDESC_PAGE21   = 12, /* Linux AArch64 TLSDESC adrp */
+    FTLC_RELOC_A64_TLSDESC_LO12     = 13, /* Linux AArch64 TLSDESC ldr */
+    FTLC_RELOC_A64_TLSDESC_ADD      = 14, /* Linux AArch64 TLSDESC add */
+    FTLC_RELOC_A64_TLSDESC_CALL     = 15, /* Linux AArch64 TLSDESC blr */
 };
 
 enum FtlcTargetKind {
@@ -257,6 +268,7 @@ typedef struct FtlcObjResult {
 FtlcMod* ftlc_mod_new(void);
 void ftlc_mod_free(FtlcMod* m);
 void ftlc_mod_set_isa(FtlcMod* m, int enable_avx2, int enable_fma, int enable_popcnt);
+void ftlc_mod_set_a64_isa(FtlcMod* m, int enable_lse, int enable_crc, int enable_crypto, int is_macos);
 void ftlc_mod_set_debug_options(FtlcMod* m, int emit_debug_lines, int emit_unwind_tables, const char* personality_sym);
 void ftlc_mod_dump_ir(FtlcMod* m);
 
@@ -281,7 +293,9 @@ FtlcFn* ftlc_mod_add_func(
 );
 void ftlc_func_set_inline_hint(FtlcFn* f, int always_inline, int no_inline);
 void ftlc_func_set_sret_size(FtlcFn* f, uint32_t sret_size);
+void ftlc_func_set_a64_sret(FtlcFn* f);
 void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull, int is_on_stack);
+void ftlc_func_set_param_align_even(FtlcFn* f, int32_t param_idx);
 void ftlc_func_set_link_section(FtlcMod* m, FtlcFn* f, const char* section, int is_used);
 void ftlc_global_set_link_section(FtlcMod* m, int32_t glob_idx, const char* section, int is_used);
 void ftlc_block_set_cold(FtlcBlock* b, int hard_cold);
@@ -313,7 +327,9 @@ void ftlc_emit_memcopy(FtlcFn* f, FtlcBlock* b, FtlcInst* dst, FtlcInst* src, in
 FtlcInst* ftlc_emit_call(FtlcFn* f, FtlcBlock* b, FtlcFn* callee, uint8_t ret_ty, FtlcInst* const* args, size_t n_args);
 FtlcInst* ftlc_emit_call_indirect(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args);
 FtlcInst* ftlc_emit_call_indirect_stack(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args, uint64_t stack_mask);
+FtlcInst* ftlc_emit_call_indirect_a64(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, FtlcInst* fn_ptr, FtlcInst* const* args, size_t n_args, uint64_t stack_mask, uint64_t even_mask, int sret_x8);
 FtlcInst* ftlc_emit_call_hi(FtlcFn* f, FtlcBlock* b, uint8_t hi_ty, FtlcInst* call_inst);
+FtlcInst* ftlc_emit_call_ret_reg(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* call_inst, uint32_t reg_idx);
 FtlcInst* ftlc_emit_gop(FtlcFn* f, FtlcBlock* b, int64_t enc, FtlcInst* x, FtlcInst* y);
 FtlcInst* ftlc_emit_rdtsc(FtlcFn* f, FtlcBlock* b);
 FtlcInst* ftlc_emit_phi(FtlcFn* f, FtlcBlock* b, uint8_t ty);
@@ -344,6 +360,7 @@ void ftlc_emit_switch(
 void ftlc_emit_ret_void(FtlcFn* f, FtlcBlock* b);
 void ftlc_emit_ret(FtlcFn* f, FtlcBlock* b, FtlcInst* val);
 void ftlc_emit_ret2(FtlcFn* f, FtlcBlock* b, FtlcInst* lo, FtlcInst* hi);
+void ftlc_emit_ret_multi(FtlcFn* f, FtlcBlock* b, FtlcInst* const* vals, size_t n);
 void ftlc_emit_unreachable(FtlcFn* f, FtlcBlock* b);
 
 /* Compile & extract raw object buffers */

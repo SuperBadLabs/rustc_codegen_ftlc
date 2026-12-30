@@ -2,7 +2,7 @@
 
 **An experimental, ultra-fast optimizing Rust (`rustc`) codegen backend powered by [FTLC](https://github.com/rysana-os/ftlc) `0.5.7`.**
 
-`rustc_codegen_ftlc` compiles real-world Rust workspaces — **500+ unmodified `crates.io` crates** including **`BurntSushi/ripgrep`**, **`astral-sh/ruff` (253 crates)**, **`sharkdp/fd`**, **`tokio` + `hyper` + `axum`**, **`wasmi`**, **`blake3` / `lz4_flex` / `pulldown-cmark` / `simd-json`**, and **`resvg` / `tiny-skia` / `image`** — into native Linux `x86_64` ELF objects (`ET_REL`), `cdylib` shared libraries, and `proc-macro` consumers that link directly with standard `rust-lld` / `cc`.
+`rustc_codegen_ftlc` compiles real-world Rust workspaces — **500+ unmodified `crates.io` crates** including **`BurntSushi/ripgrep`**, **`astral-sh/ruff` (253 crates)**, **`sharkdp/fd`**, **`tokio` + `hyper` + `axum`**, **`wasmi`**, **`blake3` / `lz4_flex` / `pulldown-cmark` / `simd-json`**, and **`resvg` / `tiny-skia` / `image`** — into native **Linux `x86_64` ELF (`ET_REL`)**, **Linux `aarch64` ELF (`ET_REL`)**, and **Apple Silicon macOS (`aarch64-apple-darwin`) Mach-O** objects, `cdylib` shared libraries, and `proc-macro` consumers that link directly with standard `rust-lld` / `cc` / Apple `ld64`.
 
 It bridges the classic gap between **Cranelift** (fast compiles, slow optimized code) and **LLVM** (fast code, heavy compile CPU):
 
@@ -29,6 +29,24 @@ Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.1
 | **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.4s` vs **`85.2s`** vs `83.2s` | **`1.20×` less** (`0.80s` incr) | `2.53` / **`4.38`** (`−31%` vs Clif) / `6.34 MB` | **`81.2%`** (`1.23×`, 25-run warmed) | **`1.47×` faster** | `0 DIFF` • `299/299` debug tests |
 | **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.2s` vs **`11.9s`** vs `11.9s` | **`1.44×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`76.3%`** (`1.31×` vs LLVM) | **`2.45×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
 | **`resvg + tiny-skia + image`** (72 crates) | `79.7s` vs **`30.7s`** vs `26.6s` | **`2.59×` less** | `2.84` / **`5.27`** (`−46%` vs Clif) / `9.79 MB` | **`37.9%`** (`36.1% → 37.9%`, `2.64×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+
+> **What Changed in `v0.5.0` (Native ARM64 Support: Apple Silicon macOS & Linux `aarch64`):**
+> - **Multi-Target FTLC `arch/a64` Object-Mode Backend (`patches/apply_backend_patch.py`, `capi/`):** Extended object-mode codegen to FTLC `0.5.7`'s `arch/a64/codegen.cpp` (`blr`, `RelocKind::A64*`, `A64ArgCursor` with `sret` in `x8`, Darwin variadic stack args, Linux even-reg `i128` alignment, Darwin packed narrow stack args, GOT/local page relocs, Darwin TLV & Linux TLSDESC, object-mode LSE/LL-SC, 3/4-reg HFA returns, AArch64 `FuncDebug`/CFI/`EhEdge`, and `target_vector_bits` clamping in `ir/memory.cpp` so AArch64 never synthesizes `V256`/`V512`). Linux `x86_64` stays **100% self-hosted (`DT_NEEDED == 0`, `%fs: == 0`)**; macOS ARM64 builds `libftlc_backend.dylib` with Apple Clang 21 and Linux `aarch64` builds `libftlc_backend.so` with `g++`.
+> - **Multi-Format `obj_writer.rs` & Arch-Parameterized `dwarf_eh.rs` (`crates/ftlc-sys/`):** Enabled the `macho` feature on existing `object = "0.36"` (**0 new crates**). Emits Mach-O ARM64 (`MH_SUBSECTIONS_VIA_SYMBOLS`, single `__TEXT,__text`, `MachOBuildVersion` `11.0`, Darwin TLV `__thread_vars`/`__thread_data`/`__thread_bss`, `__TEXT,__eh_frame` `0x10`, `__TEXT,__gcc_except_tab`, `__LD,__compact_unwind`, `__DWARF,__debug_*`) and ELF64 AArch64 (`R_AARCH64_*`, DWARF v4 CIE `code_align=4`/`ra_reg=30`/`SP=31`).
+> - **AAPCS64 ABI, AArch64 Intrinsics & `cargo-ftlc` (`crates/rustc_codegen_ftlc/`, `crates/cargo-ftlc/`):** Added `Arch::AArch64`/`Os::MacOs` dispatch, `RetAbi::Multi`/`ArgAbiKind::Multi`, narrow-int C-promotion on AArch64, NEON/CRC32/`llvm.roundeven`/`llvm.fpto{s,u}i.sat`/`ptr_mask`/`simd_reduce_{min,max}` lowering, `libm` & `constant_time_eq` AArch64 `InlineAsm` handlers, and a 3-target CI/Release matrix (`ubuntu-24.04`, `macos-14`, `ubuntu-24.04-arm`).
+> - **Apple Silicon (`aarch64-apple-darwin`, `-C target-cpu=apple-m1`) Verified Suite:** `test_suite` (`4/4` `0 DIFF`), `std_suite` (`4/4` `0 DIFF`), `tests/abi_a64.rs` (`0 DIFF`), `unwind_tests` (`-O0`/`-O3`/`-O3 -C debuginfo=1`) + `#[should_panic]` (`3/3`), macOS `cdylib` (`CDYLIB_OK=42`), host `proc-macro`, DWARF v4 `__debug_line`, and all **5/5** flagship suites (**`0 DIFF`** vs LLVM `-O3`, where Cranelift **`SIGABRT`s** on `flagship_graphics`!).
+
+### Apple Silicon (`aarch64-apple-darwin`) Flagship Benchmark (`v0.5.0`)
+
+Measured natively on Apple Silicon (`rustc 1.103.0-nightly`, FTLC `0.5.7`, `-C target-cpu=apple-m1 -C panic=abort`; Cranelift omits `target-cpu=apple-m1`, median of 3 runs, aggregated via `barrel`):
+
+| Flagship Suite | Cold Build: LLVM `-O3` vs **FTLC `-O3`** vs Clif | Runtime: LLVM `-O3` vs **FTLC `-O3`** vs Clif | vs LLVM `-O3` | vs Cranelift `-O3` | Output Parity |
+|---|---|---|---|---|---|
+| **`cargo_shootout`** (5 crates) | `4.03s` vs **`4.01s`** vs `3.18s` | `940.8 ms` vs **`1,173.3 ms`** vs `5,298.7 ms` | **`1.25×`** | **`4.52×` faster** | **`0 DIFF`** |
+| **`flagship_wasmi`** (WASM VM) | `11.12s` vs **`6.67s`** vs `6.12s` | `512.6 ms` vs **`594.9 ms`** vs `3,547.6 ms` | **`1.16×`** | **`5.96×` faster** | **`0 DIFF`** |
+| **`flagship_async`** (Tokio/Axum) | `8.13s` vs **`7.17s`** vs `6.86s` | `286.7 ms` vs **`330.3 ms`** vs `455.9 ms` | **`1.15×`** | **`1.38×` faster** | **`0 DIFF`** |
+| **`flagship_simd_codecs`** (4 codecs) | `5.28s` vs **`4.74s`** vs `4.37s` | `390.2 ms` vs **`523.8 ms`** vs `1,436.9 ms` | **`1.34×`** | **`2.74×` faster** | **`0 DIFF`** |
+| **`flagship_graphics`** (SVG/PNG/JPEG) | `15.61s` vs `250.00s` vs `FAIL` | `144.4 ms` vs **`564.1 ms`** vs **`SIGABRT`** | `3.91×` | **Clif `SIGABRT`** | **`0 DIFF`** |
 
 > **What Changed in `v0.4.2` (Upstream FTLC `0.5.7` Upgrade):**
 > - **FTLC `0.5.5 → 0.5.7` (`patches/ftlc_0.5.7_shared.patch`, `patches/apply_backend_patch.py`, `capi/`):** Rebased shared and object-mode patches onto upstream `rysana-os/ftlc 0.5.7` (keeping Patch #20 for narrow `I32` `Sar`/`SDiv`/`SRem`, `DT_NEEDED == 0`, `%fs: == 0`, and unchanged IR struct sizes). Added `text_start` stub in `ftlc_backend_unity.cpp` and bumped `FTLC_VERSION` in CI/Release workflows.
@@ -113,7 +131,7 @@ git clone --depth 1 --branch 0.5.7 https://github.com/rysana-os/ftlc.git ftlc
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.4.2)
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.5.0)
 cargo +nightly build --release --workspace
 ```
 
@@ -152,14 +170,14 @@ bash scripts/run_ruff_fd_shootout.sh
 
 ---
 
-## Current Limitations & Roadmap (`v0.4.0`)
+## Current Limitations & Roadmap (`v0.5.0`)
 
-- **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with full stock **`panic=unwind`** (`.eh_frame` + Itanium `.gcc_except_table` LSDA), `catch_unwind`, `Drop`-on-unwind, `#[should_panic]`, doctests, and opt-in `-C panic=abort`.
-- **DWARF Debuginfo Scope:** `v0.4.0` emits DWARF v4 `.debug_line`, `.debug_ranges`, `.debug_abbrev`, and `.debug_info` (`DW_TAG_compile_unit` + `DW_TAG_subprogram`) for line-level `gdb`/`addr2line`/`RUST_BACKTRACE=1`. Local variable/type DIEs (`DW_TAG_variable`) are planned for a follow-up release.
-- **Single-Threaded Default per `rustc` Process (`FTLC_CGU_JOBS` Opt-In):** The self-hosted `0 %fs:` `libftlc_backend.so` keeps `Ftl::set_jobs(1)` and `ftlc_sys::Module` `!Send + !Sync`. Opt-in `fork()`-isolated multi-CGU compilation is available via `FTLC_CGU_JOBS=N` (default `1`, since Cargo already parallelizes across crates via separate `rustc` processes).
+- **Targets:** Linux `x86_64` (`x86-64` and `x86-64-v3`, self-hosted `0 DT_NEEDED` / `0 %fs:`), Apple Silicon macOS (`aarch64-apple-darwin`, Mach-O), and Linux `aarch64` (`aarch64-unknown-linux-gnu`, ELF64) with full stock **`panic=unwind`** (`.eh_frame` + Itanium `.gcc_except_table` LSDA), `catch_unwind`, `Drop`-on-unwind, `#[should_panic]`, doctests, and opt-in `-C panic=abort`.
+- **DWARF Debuginfo Scope:** Emits DWARF v4 `.debug_line`, `.debug_ranges`, `.debug_abbrev`, and `.debug_info` (`DW_TAG_compile_unit` + `DW_TAG_subprogram`) for line-level `gdb`/`addr2line`/`dwarfdump`/`RUST_BACKTRACE=1`. Local variable/type DIEs (`DW_TAG_variable`) are planned for a follow-up release.
+- **Single-Threaded Default per `rustc` Process (`FTLC_CGU_JOBS` Opt-In):** The self-hosted `0 %fs:` Linux `x86_64` `libftlc_backend.so` keeps `Ftl::set_jobs(1)` and `ftlc_sys::Module` `!Send + !Sync`. Opt-in `fork()`-isolated multi-CGU compilation is available via `FTLC_CGU_JOBS=N` (default `1`, since Cargo already parallelizes across crates via separate `rustc` processes).
 - **No Fat LTO:** Set `CARGO_PROFILE_RELEASE_LTO=off` (handled automatically by `cargo ftlc`) for workspaces specifying `lto = true`/`"fat"` (`thin_lto_supported` is disabled automatically).
-- **Inline Assembly Policy:** Supports `syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, `cmov`/`div`, and compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.
-- **Roadmap (`v0.5.0`):** Linux & Apple Silicon macOS `aarch64` via FTLC's ARM64 backend (`ROADMAP.md`), further `resvg`/`tiny-skia`/`image` vectorization (`highp::gather`, `f32x16::save_to_u16x16`), and DWARF variable/type DIEs.
+- **Inline Assembly Policy:** Supports x86 (`syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, `cmov`/`div`) and AArch64 (`dmb`/`dsb`/`isb`/`yield`, `fsqrt`, `fmadd`, `frintn`, `cmeq.16b`, `and.16b`, `shrn.8b`, `mrs dit`) plus compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.
+- **Known `v0.5.0` Follow-Up:** Investigate `flagship_graphics` compile time on Apple Silicon (`250s` at `-O3`, likely `tiny-skia`/`zune-jpeg` unrolled scalar lane IR), plus native NEON lowering for the scalarized `llvm.aarch64.neon.*` intrinsics, further `resvg`/`tiny-skia`/`image` vectorization, and DWARF variable/type DIEs.
 
 ---
 

@@ -29,8 +29,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-x86_64-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-x86_64-
 
       - name: Cache FTLC 0.5.7 binary & source
         id: ftlc-cache
@@ -53,6 +53,102 @@ jobs:
       - name: Build libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
         run: |
           FTLC_BIN="$PWD/.ftlc-bin/ftlc" FTLC_SHARED_BIN="$PWD/.ftlc-bin/ftlc-shared" bash capi/build_backend.sh
+
+      - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
+        run: |
+          RUSTC_WRAPPER="" cargo +nightly build --release --workspace
+
+      - name: Run full test & flagship smoke suite (0 DIFF)
+        run: |
+          bash scripts/run_all_tests.sh
+
+  macos-aarch64:
+    name: Build & Test (macos-14, aarch64-apple-darwin)
+    runs-on: macos-14
+    steps:
+      - name: Checkout rustc_codegen_ftlc
+        uses: actions/checkout@v6
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-arm64-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-arm64-
+
+      - name: Cache FTLC 0.5.7 source
+        id: ftlc-cache
+        uses: actions/cache@v5
+        with:
+          path: ftlc
+          key: ftlc-${{ env.FTLC_VERSION }}-src-v1
+
+      - name: Clone FTLC 0.5.7 source
+        if: steps.ftlc-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
+
+      - name: Build libftlc_backend.dylib (Apple Clang arm64)
+        run: |
+          bash capi/build_backend.sh
+
+      - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
+        run: |
+          RUSTC_WRAPPER="" cargo +nightly build --release --workspace
+
+      - name: Run ftlc-sys Mach-O smoke test
+        run: |
+          cargo +nightly test -p ftlc-sys --test macho_smoke
+
+      - name: Run full test & flagship smoke suite (0 DIFF)
+        run: |
+          bash scripts/run_all_tests.sh
+
+  linux-aarch64:
+    name: Build & Test (ubuntu-24.04-arm, aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout rustc_codegen_ftlc
+        uses: actions/checkout@v6
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-arm64-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-arm64-
+
+      - name: Cache FTLC 0.5.7 source
+        id: ftlc-cache
+        uses: actions/cache@v5
+        with:
+          path: ftlc
+          key: ftlc-${{ env.FTLC_VERSION }}-src-v1
+
+      - name: Clone FTLC 0.5.7 source
+        if: steps.ftlc-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
+
+      - name: Build libftlc_backend.so (g++ aarch64)
+        run: |
+          bash capi/build_backend.sh
 
       - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
         run: |

@@ -5,8 +5,8 @@ This document captures the verified baseline through **`v0.4.0`** (DWARF v4 debu
 ```mermaid
 flowchart LR
     V032["v0.3.2 (Shipped)\nLinux x86_64, panic=abort\n99.9% Top-1000 Build\n100% Top-200 Tests"]
-    V040["v0.4.0 (Implemented)\nDWARF v4 + .eh_frame + LSDA\npanic=unwind & stock cargo test\n177/177 Top-200 Tests (4,086)"]
-    V050["v0.5.0: AArch64 + macOS\nFTLC arch/a64 object_mode\nELF64 AArch64 + Mach-O ARM64\nAAPCS64 ABI + NEON"]
+    V040["v0.4.0–v0.4.2 (Shipped)\nDWARF v4 + .eh_frame + LSDA\npanic=unwind + FTLC 0.5.7"]
+    V050["v0.5.0 (Implemented)\nFTLC arch/a64 object_mode\nELF64 AArch64 + Mach-O ARM64\nAAPCS64 ABI + NEON"]
     V100["v1.0.0: Ecosystem\nUpstream FTLC PRs, ThinLTO,\ncompiletest, Win64/WASM"]
 
     V032 --> V040
@@ -31,6 +31,7 @@ flowchart LR
 | **`v0.4.0`** | Zero-dep DWARF v4 (`.debug_line`/`.debug_ranges`/`.debug_abbrev`/`.debug_info`), decoupled `.eh_frame` CFI + Itanium LSDA (`.gcc_except_table`), `panic=unwind` / `catch_unwind` / `Drop`-on-unwind / `#[should_panic]` / doctests, `FTL2` fork protocol, Patch #21 (`EhEdge` side-map + leaf invoke inlining) & DFS `is_trivial_cleanup_bb` | **`249 / 249` (`100.0%`)** Top-250 `-O3` + **`83 / 83`** `proc-macro` builds · **`177 / 177` (`100.0%`)** Top-200 stock `panic=unwind` unit tests (**`4,086`** `#[test]` cases, **`+211`**, 7 newly unlocked crates, `0` regressions) · `cargo_shootout` `-O3` unwind ~**`+3.9%`** geomean vs abort |
 | **`v0.4.1`** | Non-null aligned ZST local pointers (fixing FTLC-compiled host `serde_derive`), `take_eh_call` non-leaf invoke-site inlining propagation, `actions/checkout@v6` + `actions/cache@v5` (Node 24) | `serde_derive` no-`--target` **`0 DIFF`** · `cargo_shootout` unwind **`+2.9%`** geomean (`total_fns` `1,427 → 1,285`, `.eh_frame` `−6.7%`) · **`249/249`** Top-250 + **`177/177`** Top-200 (`4,086` tests, `0` regressions) |
 | **`v0.4.2`** | Upstream `rysana-os/ftlc 0.5.5 → 0.5.7` upgrade (`ftlc_0.5.7_shared.patch`, `plain_atomic_access` rebase, `text_start` stub, Patch #20 retained) | `100%` hash parity vs `0.5.5` across 5 flagship suites (`DT_NEEDED == 0`, `%fs: == 0`) · **`249/249`** Top-250 (`16.3s`) + **`83/83`** `proc-macro` (`25.5s`) + **`177/177`** Top-200 (`4,086` tests, `66.9s`, `0` regressions) |
+| **`v0.5.0`** | Native ARM64 support (`aarch64-apple-darwin` Mach-O & `aarch64-unknown-linux-gnu` ELF64), FTLC `arch/a64` object-mode patch, `target_vector_bits` `V256`/`V512` clamp, AAPCS64 ABI, AArch64 DWARF/CFI/compact-unwind/TLV, NEON/CRC32/inline-asm lowering, 3-target CI/Release matrix | **5/5** flagship suites **`0 DIFF`** vs LLVM `-O3` on Apple Silicon (`1.15×–1.34×` of LLVM, **`1.38×–5.96×` faster than Clif**; Clif `SIGABRT`s on `flagship_graphics`) · `abi_a64` + `unwind` + `cdylib` + `proc-macro` PASS · HeMan `x86_64` `DT_NEEDED == 0`, `%fs: == 0` |
 
 ---
 

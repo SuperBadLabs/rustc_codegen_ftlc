@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SO="$ROOT/target/release/librustc_codegen_ftlc.so"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    EXT="dylib"
+    export PATH="$HOME/.cargo/bin:$PATH"
+else
+    EXT="so"
+fi
+SO="$ROOT/target/release/librustc_codegen_ftlc.$EXT"
+export FTLC_BACKEND_LIB="$ROOT/build/libftlc_backend.$EXT"
 OUT_DIR="/tmp/rustc_codegen_ftlc_std_tests"
 mkdir -p "$OUT_DIR"
 

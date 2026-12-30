@@ -126,18 +126,23 @@ fn same_const_operand<'tcx>(a: &Operand<'tcx>, b: &Operand<'tcx>) -> bool {
     }
 }
 
-fn supported_vec_binop(op: MirBinOp, lane_ty: FtlcTy, signed: bool, is_vv: bool, has_avx2: bool) -> bool {
+fn supported_vec_binop(op: MirBinOp, lane_ty: FtlcTy, signed: bool, is_vv: bool, has_avx2: bool, is_aarch64: bool) -> bool {
     let is_fp = matches!(lane_ty, FtlcTy::F32 | FtlcTy::F64);
     if is_fp {
         return matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div);
     }
     match op {
         MirBinOp::Add | MirBinOp::Sub | MirBinOp::BitAnd | MirBinOp::BitOr | MirBinOp::BitXor => true,
-        MirBinOp::Mul => match lane_ty {
-            FtlcTy::I16 => true,
-            FtlcTy::I32 => has_avx2,
-            _ => false,
-        },
+        MirBinOp::Mul => {
+            if is_aarch64 {
+                return false;
+            }
+            match lane_ty {
+                FtlcTy::I16 => true,
+                FtlcTy::I32 => has_avx2,
+                _ => false,
+            }
+        }
         MirBinOp::Shl | MirBinOp::Shr => {
             if is_vv {
                 return false;
@@ -399,7 +404,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 true
             }
             ElemOp::BinVV { op, ref a, ref b } if a.index == 0 && b.index == 0 => {
-                if !supported_vec_binop(op, lane_ty, signed, true, self.cx.has_avx2) {
+                if !supported_vec_binop(op, lane_ty, signed, true, self.cx.has_avx2, self.cx.is_aarch64) {
                     return false;
                 }
                 for (k, fop) in fields.iter().enumerate() {
@@ -424,7 +429,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 true
             }
             ElemOp::BinVS { op, ref a, ref scalar } if a.index == 0 => {
-                if !supported_vec_binop(op, lane_ty, signed, false, self.cx.has_avx2) {
+                if !supported_vec_binop(op, lane_ty, signed, false, self.cx.has_avx2, self.cx.is_aarch64) {
                     return false;
                 }
                 for (k, fop) in fields.iter().enumerate() {
@@ -478,7 +483,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 true
             }
             ElemOp::BinSV { op, ref scalar, ref b } if b.index == 0 => {
-                if !supported_vec_binop(op, lane_ty, signed, false, self.cx.has_avx2)
+                if !supported_vec_binop(op, lane_ty, signed, false, self.cx.has_avx2, self.cx.is_aarch64)
                     || matches!(op, MirBinOp::Shl | MirBinOp::Shr)
                 {
                     return false;
@@ -1093,7 +1098,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             {
                 if valid_arg_root(&root_a)
                     && valid_arg_root(&root_b)
-                    && supported_vec_binop(base_op, lane_ty, signed, true, self.cx.has_avx2)
+                    && supported_vec_binop(base_op, lane_ty, signed, true, self.cx.has_avx2, self.cx.is_aarch64)
                 {
                     self.cur_bb = self.bb_map[0];
                     let pa = self.lower_place(root_a);
@@ -1127,7 +1132,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             {
                 if valid_arg_root(&root_a)
                     && valid_arg_root(&root_b)
-                    && supported_vec_binop(shift_op, lane_ty, signed, false, self.cx.has_avx2)
+                    && supported_vec_binop(shift_op, lane_ty, signed, false, self.cx.has_avx2, self.cx.is_aarch64)
                 {
                     self.cur_bb = self.bb_map[0];
                     let pa = self.lower_place(root_a);
@@ -1145,6 +1150,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             FtlcTy::I64 => 63i64,
                             _ => return false,
                         };
+                        if self.cx.is_aarch64 {
+                            return false;
+                        }
                         let vb = self.emit_load(vty, vty, false, pb.ptr, b_align);
                         let (low_ty, low_kind) = if matches!(lane_ty, FtlcTy::I64) {
                             (FtlcTy::I64, VTOINT_LOW64)
@@ -1545,6 +1553,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let slot = self.local_slots[0].unwrap();
                 let (a, b) = self.load_abi_pair_from_ptr(slot, ret_layout, ta, tb);
                 unsafe { (self.api.emit_ret2)(self.ftlc_fn, self.cur_bb, a, b) };
+            }
+            crate::abi::RetAbi::Multi(ts, count) => {
+                let slot = self.local_slots[0].unwrap();
+                let base_align = ret_layout.align.bytes().max(1) as u32;
+                let mut vals = Vec::with_capacity(count as usize);
+                let mut off = 0i64;
+                for k in 0..(count as usize) {
+                    let t = ts[k];
+                    let sz = crate::mir_lower::ty_byte_size(t);
+                    let ep = self.emit_ptr_add(slot, off);
+                    vals.push(self.emit_load(t, t, false, ep, base_align.min(sz)));
+                    off += sz as i64;
+                }
+                unsafe { (self.api.emit_ret_multi)(self.ftlc_fn, self.cur_bb, vals.as_ptr(), vals.len()) };
             }
         }
     }

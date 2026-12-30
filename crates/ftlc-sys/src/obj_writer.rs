@@ -1,7 +1,10 @@
 use crate::*;
-use object::elf;
+use object::{elf, macho};
 use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
-use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
+use object::{
+    Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind,
+    SymbolFlags, SymbolKind, SymbolScope,
+};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
@@ -13,19 +16,107 @@ unsafe fn cstr_to_str<'a>(p: *const std::ffi::c_char) -> &'a str {
     }
 }
 
-pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
-    let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
-    // Mark non-executable stack (.note.GNU-stack, empty PROGBITS, flags=0) to silence ld warning
-    let _gnu_stack = obj.add_section(vec![], b".note.GNU-stack".to_vec(), object::SectionKind::Linker);
+fn split_macho_section(spec: &str, default_seg: &str) -> (Vec<u8>, Vec<u8>) {
+    if let Some((seg, rest)) = spec.split_once(',') {
+        let sect = rest.split(',').next().unwrap_or(rest).trim();
+        let seg = seg.trim();
+        let seg_bytes = seg.as_bytes();
+        let sect_bytes = sect.as_bytes();
+        (
+            seg_bytes[..seg_bytes.len().min(16)].to_vec(),
+            sect_bytes[..sect_bytes.len().min(16)].to_vec(),
+        )
+    } else {
+        let sect_bytes = spec.as_bytes();
+        (
+            default_seg.as_bytes().to_vec(),
+            sect_bytes[..sect_bytes.len().min(16)].to_vec(),
+        )
+    }
+}
 
+fn mangle_sym(name: &str, _is_macho: bool) -> String {
+    // object 0.36 Mach-O writer automatically prepends '_' to symbol names!
+    name.to_string()
+}
+
+fn parse_data_reloc_flags(format: ObjFormat) -> RelocationFlags {
+    match format {
+        ObjFormat::ElfX86_64 => RelocationFlags::Elf { r_type: elf::R_X86_64_64 },
+        ObjFormat::ElfAArch64 => RelocationFlags::Elf { r_type: elf::R_AARCH64_ABS64 },
+        ObjFormat::MachOAArch64 => RelocationFlags::MachO {
+            r_type: macho::ARM64_RELOC_UNSIGNED,
+            r_pcrel: false,
+            r_length: 3,
+        },
+    }
+}
+
+pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
+    write_object(res, ObjFormat::ElfX86_64, debug_meta)
+}
+
+pub fn write_object(
+    res: &FtlcObjResult,
+    format: ObjFormat,
+    debug_meta: Option<&DebugInfoMeta>,
+) -> Result<Vec<u8>, String> {
+    let is_macho = format.is_macho();
+    let (bin_fmt, arch) = match format {
+        ObjFormat::ElfX86_64 => (BinaryFormat::Elf, Architecture::X86_64),
+        ObjFormat::ElfAArch64 => (BinaryFormat::Elf, Architecture::Aarch64),
+        ObjFormat::MachOAArch64 => (BinaryFormat::MachO, Architecture::Aarch64),
+    };
+    let mut obj = Object::new(bin_fmt, arch, Endianness::Little);
+
+    if is_macho {
+        obj.set_subsections_via_symbols();
+        let mut bv = object::write::MachOBuildVersion::default();
+        bv.platform = macho::PLATFORM_MACOS;
+        bv.minos = (11 << 16) | (0 << 8);
+        bv.sdk = (14 << 16) | (0 << 8);
+        obj.set_macho_build_version(bv);
+    } else {
+        // Mark non-executable stack (.note.GNU-stack, empty PROGBITS, flags=0) to silence ld warning
+        let _gnu_stack = obj.add_section(vec![], b".note.GNU-stack".to_vec(), SectionKind::Linker);
+    }
+
+    let macho_text_sec = if is_macho {
+        Some(obj.section_id(StandardSection::Text))
+    } else {
+        None
+    };
     let rodata_sec = obj.section_id(StandardSection::ReadOnlyData);
     let relro_sec = obj.section_id(StandardSection::ReadOnlyDataWithRel);
     let data_sec = obj.section_id(StandardSection::Data);
     let bss_sec = obj.section_id(StandardSection::UninitializedData);
-    let tdata_sec = obj.section_id(StandardSection::Tls);
-    let tbss_sec = obj.section_id(StandardSection::UninitializedTls);
+    let (tdata_sec, tbss_sec) = if is_macho {
+        let td = obj.add_section(b"__DATA".to_vec(), b"__thread_data".to_vec(), SectionKind::Tls);
+        obj.section_mut(td).flags = SectionFlags::MachO {
+            flags: macho::S_THREAD_LOCAL_REGULAR,
+        };
+        let tb = obj.add_section(b"__DATA".to_vec(), b"__thread_bss".to_vec(), SectionKind::UninitializedTls);
+        obj.section_mut(tb).flags = SectionFlags::MachO {
+            flags: macho::S_THREAD_LOCAL_ZEROFILL,
+        };
+        (td, tb)
+    } else {
+        (
+            obj.section_id(StandardSection::Tls),
+            obj.section_id(StandardSection::UninitializedTls),
+        )
+    };
+    let macho_tvars_sec = if is_macho {
+        let tv = obj.add_section(b"__DATA".to_vec(), b"__thread_vars".to_vec(), SectionKind::Data);
+        obj.section_mut(tv).flags = SectionFlags::MachO {
+            flags: macho::S_THREAD_LOCAL_VARIABLES,
+        };
+        Some(tv)
+    } else {
+        None
+    };
 
-    // 1. Function symbols & per-function ELF sections (.text.<sym>) for --gc-sections
+    // 1. Function symbols & sections
     let code_slice = if res.code.is_null() || res.code_size == 0 {
         &[]
     } else {
@@ -41,29 +132,43 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
     let mut span_table: Vec<(u64, u64, SectionId, u64)> = Vec::with_capacity(funcs.len());
     let mut defined_sym_by_name: HashMap<String, SymbolId> = HashMap::new();
     let mut placeholder_syms: Vec<Option<SymbolId>> = vec![None; funcs.len()];
-    let mut custom_secs: HashMap<(String, SectionKind), SectionId> = HashMap::new();
+    let mut custom_secs: HashMap<(Vec<u8>, Vec<u8>, SectionKind), SectionId> = HashMap::new();
     let mut retain_secs: HashMap<SectionId, SectionKind> = HashMap::new();
     let mut func_debug_infos: Vec<dwarf_eh::FuncSectionInfo<'_>> = Vec::with_capacity(funcs.len());
 
     let mut get_or_add_custom_sec =
-        |obj: &mut Object, retain: &mut HashMap<SectionId, SectionKind>, name: &str, kind: SectionKind, is_used: bool| -> SectionId {
-        let key = (name.to_string(), kind);
-        let sec = *custom_secs.entry(key).or_insert_with(|| {
-            obj.add_section(vec![], name.as_bytes().to_vec(), kind)
-        });
-        if is_used {
-            retain.insert(sec, kind);
-        }
-        sec
-    };
+        |obj: &mut Object,
+         retain: &mut HashMap<SectionId, SectionKind>,
+         name: &str,
+         kind: SectionKind,
+         is_used: bool|
+         -> SectionId {
+            let (seg, sect) = if is_macho {
+                let default_seg = match kind {
+                    SectionKind::Text | SectionKind::ReadOnlyData => "__TEXT",
+                    _ => "__DATA",
+                };
+                split_macho_section(name, default_seg)
+            } else {
+                (vec![], name.as_bytes().to_vec())
+            };
+            let key = (seg.clone(), sect.clone(), kind);
+            let sec = *custom_secs.entry(key).or_insert_with(|| {
+                obj.add_section(seg, sect, kind)
+            });
+            if is_used {
+                retain.insert(sec, kind);
+            }
+            sec
+        };
 
-    // Pass 1: emit one .text.<name> (or custom #[link_section]) section per canonical function span
+    // Pass 1: emit canonical function spans
     for (i, f) in funcs.iter().enumerate() {
         let raw_name = unsafe { cstr_to_str(f.name) };
-        let name = if raw_name.is_empty() {
-            format!(".Lfn_{i}")
+        let sym_name = if raw_name.is_empty() {
+            if is_macho { format!("Lfn_{i}") } else { format!(".Lfn_{i}") }
         } else {
-            raw_name.to_string()
+            mangle_sym(raw_name, is_macho)
         };
         if f.fold_target >= 0 {
             continue;
@@ -76,8 +181,16 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         let custom_sec_name = unsafe { cstr_to_str(f.link_section) };
         let sec = if !custom_sec_name.is_empty() {
             get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::Text, f.is_used != 0)
+        } else if let Some(text_sec) = macho_text_sec {
+            // Mach-O hard limit is 255 sections/object: keep normal functions in one __TEXT,__text
+            // and rely on MH_SUBSECTIONS_VIA_SYMBOLS for per-symbol -dead_strip!
+            if f.is_used != 0 {
+                get_or_add_custom_sec(&mut obj, &mut retain_secs, "__TEXT,__used_text", SectionKind::Text, true)
+            } else {
+                text_sec
+            }
         } else {
-            let sec_name = format!(".text.{name}");
+            let sec_name = format!(".text.{sym_name}");
             let s = obj.add_section(vec![], sec_name.into_bytes(), SectionKind::Text);
             if f.is_used != 0 {
                 retain_secs.insert(s, SectionKind::Text);
@@ -88,7 +201,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         let end = start.saturating_add(f.size as usize);
         if end > code_slice.len() {
             return Err(format!(
-                "function {name} span [{start}..{end}) exceeds code buffer len {}",
+                "function {sym_name} span [{start}..{end}) exceeds code buffer len {}",
                 code_slice.len()
             ));
         }
@@ -101,7 +214,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         let entry_val = sec_off + f.entry_offset as u64;
         let sym_size = f.size.saturating_sub(f.entry_offset as u64);
         let sym = obj.add_symbol(Symbol {
-            name: name.as_bytes().to_vec(),
+            name: sym_name.as_bytes().to_vec(),
             value: entry_val,
             size: sym_size,
             kind: SymbolKind::Text,
@@ -115,13 +228,16 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         if end > start {
             span_table.push((f.span_offset, f.span_offset + f.size, sec, sec_off));
             func_debug_infos.push(dwarf_eh::FuncSectionInfo {
-                name: unsafe { cstr_to_str(f.name) },
+                name: raw_name,
                 sym: f,
+                sym_id: sym,
                 sec,
                 sec_off,
             });
         }
-        defined_sym_by_name.insert(name, sym);
+        if !raw_name.is_empty() {
+            defined_sym_by_name.insert(raw_name.to_string(), sym);
+        }
     }
 
     // Pass 2: emit ICF-folded twins as symbol aliases inside their canonical twin's section
@@ -130,10 +246,10 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
             continue;
         }
         let raw_name = unsafe { cstr_to_str(f.name) };
-        let name = if raw_name.is_empty() {
-            format!(".Lfn_{i}")
+        let sym_name = if raw_name.is_empty() {
+            if is_macho { format!("Lfn_{i}") } else { format!(".Lfn_{i}") }
         } else {
-            raw_name.to_string()
+            mangle_sym(raw_name, is_macho)
         };
         let mut canon = f.fold_target as usize;
         let mut hops = 0usize;
@@ -144,7 +260,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         let (canon_sec, canon_val) = func_sec
             .get(canon)
             .and_then(|x| *x)
-            .ok_or_else(|| format!("folded function {name} targets missing canonical idx {canon}"))?;
+            .ok_or_else(|| format!("folded function {sym_name} targets missing canonical idx {canon}"))?;
         let canon_f = &funcs[canon];
         let scope = if f.exported != 0 {
             SymbolScope::Dynamic
@@ -152,7 +268,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
             SymbolScope::Compilation
         };
         let sym = obj.add_symbol(Symbol {
-            name: name.as_bytes().to_vec(),
+            name: sym_name.as_bytes().to_vec(),
             value: canon_val,
             size: canon_f.size.saturating_sub(canon_f.entry_offset as u64),
             kind: SymbolKind::Text,
@@ -163,7 +279,9 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         });
         placeholder_syms[i] = Some(sym);
         func_sec[i] = Some((canon_sec, canon_val));
-        defined_sym_by_name.insert(name, sym);
+        if !raw_name.is_empty() {
+            defined_sym_by_name.insert(raw_name.to_string(), sym);
+        }
     }
 
     for s in placeholder_syms {
@@ -171,22 +289,23 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
     }
     span_table.sort_unstable_by_key(|&(start, _, _, _)| start);
 
-    // Helper for undefined external symbols (deduplicated by name)
+    // Helper for undefined external symbols (keyed by unmangled name; mangled inside symbol table)
     let mut extern_syms: HashMap<String, SymbolId> = HashMap::new();
     let get_or_add_extern = |obj: &mut Object,
                              defined: &HashMap<String, SymbolId>,
                              ext: &mut HashMap<String, SymbolId>,
-                             name: &str,
+                             raw_name: &str,
                              kind: SymbolKind|
      -> SymbolId {
-        if let Some(&id) = defined.get(name) {
+        if let Some(&id) = defined.get(raw_name) {
             return id;
         }
-        if let Some(&id) = ext.get(name) {
+        if let Some(&id) = ext.get(raw_name) {
             return id;
         }
+        let mangled = mangle_sym(raw_name, is_macho);
         let id = obj.add_symbol(Symbol {
-            name: name.as_bytes().to_vec(),
+            name: mangled.into_bytes(),
             value: 0,
             size: 0,
             kind,
@@ -195,11 +314,11 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
-        ext.insert(name.to_string(), id);
+        ext.insert(raw_name.to_string(), id);
         id
     };
 
-    // 3. Emit strings in .rodata
+    // 3. Emit strings in rodata (__TEXT,__const on Mach-O to safely handle embedded NULs)
     let strings = if res.strings.is_null() || res.n_strings == 0 {
         &[]
     } else {
@@ -209,8 +328,9 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
     for (i, s) in strings.iter().enumerate() {
         let bytes = unsafe { std::slice::from_raw_parts(s.data, s.size as usize) };
         let off = obj.append_section_data(rodata_sec, bytes, 1);
+        let sname = if is_macho { format!("Lstr_{i}") } else { format!(".Lstr_{i}") };
         let sym = obj.add_symbol(Symbol {
-            name: format!(".Lstr_{i}").into_bytes(),
+            name: sname.into_bytes(),
             value: off,
             size: bytes.len() as u64,
             kind: SymbolKind::Data,
@@ -222,7 +342,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         str_syms.push(sym);
     }
 
-    // 4. Emit globals (.rodata / .data.rel.ro / .data / .bss / Undefined)
+    // 4. Emit globals
     let globals = if res.globals.is_null() || res.n_globals == 0 {
         &[]
     } else {
@@ -233,7 +353,6 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
 
     for (i, g) in globals.iter().enumerate() {
         if g.is_func_ref != 0 {
-            // Pseudo-global pointing to a function (resolved directly in code relocs)
             continue;
         }
         let raw_name = unsafe { cstr_to_str(g.name) };
@@ -251,7 +370,13 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
             SymbolScope::Compilation
         };
         let sym_name = if g.exported != 0 && !raw_name.is_empty() {
-            raw_name.to_string()
+            mangle_sym(raw_name, is_macho)
+        } else if is_macho {
+            if raw_name.is_empty() || raw_name == ".LC" {
+                format!("Lglob_{i}")
+            } else {
+                format!("Lglob_{i}_{raw_name}")
+            }
         } else if raw_name.is_empty() || raw_name == ".LC" {
             format!(".Lglob_{i}")
         } else {
@@ -259,6 +384,81 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         };
 
         let custom_sec_name = unsafe { cstr_to_str(g.link_section) };
+        if is_macho && g.is_tls != 0 {
+            // macOS ARM64 Darwin TLV: init data in __thread_data/__thread_bss + 24-byte descriptor in __thread_vars
+            let (init_sec, init_off) = if g.is_zero != 0 && g.n_relocs == 0 {
+                let off = obj.append_section_bss(tbss_sec, (g.size as u64).max(1), align);
+                (tbss_sec, off)
+            } else {
+                let owned_zeros;
+                let bytes: &[u8] = if !g.data.is_null() && g.size > 0 {
+                    unsafe { std::slice::from_raw_parts(g.data, g.size as usize) }
+                } else {
+                    owned_zeros = vec![0u8; (g.size as usize).max(1)];
+                    &owned_zeros
+                };
+                let off = obj.append_section_data(tdata_sec, bytes, align);
+                (tdata_sec, off)
+            };
+            let init_sym_name = format!("{sym_name}$tlv$init");
+            let init_sym = obj.add_symbol(Symbol {
+                name: init_sym_name.into_bytes(),
+                value: init_off,
+                size: g.size as u64,
+                kind: SymbolKind::Tls,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(init_sec),
+                flags: SymbolFlags::None,
+            });
+            let tvars_sec = macho_tvars_sec.expect("macOS __thread_vars section must exist");
+            let desc = [0u8; 24];
+            let desc_off = obj.append_section_data(tvars_sec, &desc, 8);
+            let bootstrap_sym = get_or_add_extern(&mut obj, &defined_sym_by_name, &mut extern_syms, "_tlv_bootstrap", SymbolKind::Text);
+            let u64_reloc = RelocationFlags::MachO {
+                r_type: macho::ARM64_RELOC_UNSIGNED,
+                r_pcrel: false,
+                r_length: 3,
+            };
+            obj.add_relocation(
+                tvars_sec,
+                Relocation {
+                    offset: desc_off,
+                    symbol: bootstrap_sym,
+                    addend: 0,
+                    flags: u64_reloc,
+                },
+            )
+            .map_err(|e| format!("add TLV bootstrap reloc failed: {e}"))?;
+            obj.add_relocation(
+                tvars_sec,
+                Relocation {
+                    offset: desc_off + 16,
+                    symbol: init_sym,
+                    addend: 0,
+                    flags: u64_reloc,
+                },
+            )
+            .map_err(|e| format!("add TLV init reloc failed: {e}"))?;
+            let desc_sym = obj.add_symbol(Symbol {
+                name: sym_name.into_bytes(),
+                value: desc_off,
+                size: 24,
+                kind: SymbolKind::Tls,
+                scope,
+                weak: false,
+                section: SymbolSection::Section(tvars_sec),
+                flags: SymbolFlags::None,
+            });
+            glob_syms[i] = Some(desc_sym);
+            // Any relocs inside the TLS initializer attach to init_sec at init_off
+            glob_placements[i] = Some((init_sec, init_off));
+            if g.exported != 0 && !raw_name.is_empty() {
+                defined_sym_by_name.insert(raw_name.to_string(), desc_sym);
+            }
+            continue;
+        }
+
         let (sec, off) = if g.is_tls != 0 {
             if g.is_zero != 0 && g.n_relocs == 0 {
                 let s = if !custom_sec_name.is_empty() {
@@ -306,7 +506,14 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
                 } else {
                     SectionKind::Data
                 };
-                let sname = format!(".data.used.{sym_name}");
+                let sname = if is_macho {
+                    match kind {
+                        SectionKind::ReadOnlyData => "__TEXT,__used_const".to_string(),
+                        _ => "__DATA,__used_data".to_string(),
+                    }
+                } else {
+                    format!(".data.used.{sym_name}")
+                };
                 get_or_add_custom_sec(&mut obj, &mut retain_secs, &sname, kind, true)
             } else if g.is_ro != 0 {
                 if g.n_relocs > 0 { relro_sec } else { rodata_sec }
@@ -325,7 +532,7 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         };
 
         let sym = obj.add_symbol(Symbol {
-            name: sym_name.as_bytes().to_vec(),
+            name: sym_name.into_bytes(),
             value: off,
             size: g.size as u64,
             kind: if g.is_tls != 0 { SymbolKind::Tls } else { SymbolKind::Data },
@@ -336,12 +543,13 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
         });
         glob_syms[i] = Some(sym);
         glob_placements[i] = Some((sec, off));
-        if g.exported != 0 {
-            defined_sym_by_name.insert(sym_name, sym);
+        if g.exported != 0 && !raw_name.is_empty() {
+            defined_sym_by_name.insert(raw_name.to_string(), sym);
         }
     }
 
     // 5. Emit global-to-global / global-to-func / global-to-string data relocations
+    let data_reloc_flags = parse_data_reloc_flags(format);
     for (i, g) in globals.iter().enumerate() {
         if g.n_relocs == 0 || g.relocs.is_null() {
             continue;
@@ -361,20 +569,33 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
                 TARGET_STRING => str_syms[gr.target_index as usize],
                 k => return Err(format!("unknown global reloc target_kind {k}")),
             };
+            let rel_off = base_off + gr.offset as u64;
+            let rel_addend = if is_macho {
+                // On Mach-O ARM64_RELOC_UNSIGNED, addend is encoded inline in the 8-byte slot
+                let sec_data = obj.section_mut(sec).data_mut();
+                let at = rel_off as usize;
+                if at + 8 <= sec_data.len() {
+                    let cur = i64::from_le_bytes(sec_data[at..at + 8].try_into().unwrap());
+                    sec_data[at..at + 8].copy_from_slice(&cur.wrapping_add(gr.addend).to_le_bytes());
+                }
+                0
+            } else {
+                gr.addend
+            };
             obj.add_relocation(
                 sec,
                 Relocation {
-                    offset: base_off + gr.offset as u64,
+                    offset: rel_off,
                     symbol: target_sym,
-                    addend: gr.addend,
-                    flags: RelocationFlags::Elf { r_type: elf::R_X86_64_64 },
+                    addend: rel_addend,
+                    flags: data_reloc_flags,
                 },
             )
             .map_err(|e| format!("add global reloc failed: {e}"))?;
         }
     }
 
-    // 6. Emit .text relocations
+    // 6. Emit .text / __TEXT,__text relocations
     let relocs = if res.relocs.is_null() || res.n_relocs == 0 {
         &[]
     } else {
@@ -392,14 +613,6 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
             TARGET_STRING => str_syms[cr.target_index as usize],
             k => return Err(format!("unknown code reloc target_kind {k}")),
         };
-        let (r_type, addend) = match cr.kind {
-            RELOC_CALL_REL32 => (elf::R_X86_64_PLT32, cr.addend - 4),
-            RELOC_PC32 => (elf::R_X86_64_PC32, cr.addend - 4),
-            RELOC_GOTPCREL => (elf::R_X86_64_GOTPCREL, cr.addend - 4),
-            RELOC_ABS64 => (elf::R_X86_64_64, cr.addend),
-            RELOC_GOTTPOFF => (elf::R_X86_64_GOTTPOFF, cr.addend - 4),
-            k => return Err(format!("unknown code reloc kind {k}")),
-        };
         let cr_off = cr.offset as u64;
         let idx = span_table.partition_point(|&(start, _, _, _)| start <= cr_off);
         let (span_start, span_end, fn_sec, fn_sec_off) = if idx > 0 {
@@ -412,42 +625,127 @@ pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>)
                 "code reloc at offset {cr_off} falls outside nearest function span [{span_start}..{span_end})"
             ));
         }
+        let rel_offset = fn_sec_off + (cr_off - span_start);
+        let (flags, addend) = match format {
+            ObjFormat::ElfX86_64 => {
+                let (rt, add) = match cr.kind {
+                    RELOC_CALL_REL32 => (elf::R_X86_64_PLT32, cr.addend - 4),
+                    RELOC_PC32 => (elf::R_X86_64_PC32, cr.addend - 4),
+                    RELOC_GOTPCREL => (elf::R_X86_64_GOTPCREL, cr.addend - 4),
+                    RELOC_ABS64 => (elf::R_X86_64_64, cr.addend),
+                    RELOC_GOTTPOFF => (elf::R_X86_64_GOTTPOFF, cr.addend - 4),
+                    k => return Err(format!("unknown x86_64 code reloc kind {k}")),
+                };
+                (RelocationFlags::Elf { r_type: rt }, add)
+            }
+            ObjFormat::ElfAArch64 => {
+                let rt = match cr.kind {
+                    RELOC_A64_CALL26 => elf::R_AARCH64_CALL26,
+                    RELOC_A64_ADR_PAGE21 => elf::R_AARCH64_ADR_PREL_PG_HI21,
+                    RELOC_A64_ADD_LO12 => {
+                        let word = if (cr_off as usize) + 4 <= code_slice.len() {
+                            u32::from_le_bytes(code_slice[cr_off as usize..cr_off as usize + 4].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        if (word & 0x3B00_0000) == 0x3900_0000 {
+                            let scale = if (word & 0x0480_0000) == 0x0480_0000 && (word >> 30) == 0 {
+                                4
+                            } else {
+                                word >> 30
+                            };
+                            match scale {
+                                0 => elf::R_AARCH64_LDST8_ABS_LO12_NC,
+                                1 => elf::R_AARCH64_LDST16_ABS_LO12_NC,
+                                2 => elf::R_AARCH64_LDST32_ABS_LO12_NC,
+                                3 => elf::R_AARCH64_LDST64_ABS_LO12_NC,
+                                4 => elf::R_AARCH64_LDST128_ABS_LO12_NC,
+                                _ => elf::R_AARCH64_ADD_ABS_LO12_NC,
+                            }
+                        } else {
+                            elf::R_AARCH64_ADD_ABS_LO12_NC
+                        }
+                    }
+                    RELOC_A64_GOT_PAGE21 => elf::R_AARCH64_ADR_GOT_PAGE,
+                    RELOC_A64_GOT_LO12 => elf::R_AARCH64_LD64_GOT_LO12_NC,
+                    RELOC_A64_TLSDESC_PAGE21 => elf::R_AARCH64_TLSDESC_ADR_PAGE21,
+                    RELOC_A64_TLSDESC_LO12 => elf::R_AARCH64_TLSDESC_LD64_LO12,
+                    RELOC_A64_TLSDESC_ADD => elf::R_AARCH64_TLSDESC_ADD_LO12,
+                    RELOC_A64_TLSDESC_CALL => elf::R_AARCH64_TLSDESC_CALL,
+                    k => return Err(format!("unknown aarch64 ELF code reloc kind {k}")),
+                };
+                (RelocationFlags::Elf { r_type: rt }, cr.addend)
+            }
+            ObjFormat::MachOAArch64 => {
+                let (rt, pcrel, len) = match cr.kind {
+                    RELOC_A64_CALL26 => (macho::ARM64_RELOC_BRANCH26, true, 2),
+                    RELOC_A64_ADR_PAGE21 => (macho::ARM64_RELOC_PAGE21, true, 2),
+                    RELOC_A64_ADD_LO12 => (macho::ARM64_RELOC_PAGEOFF12, false, 2),
+                    RELOC_A64_GOT_PAGE21 => (macho::ARM64_RELOC_GOT_LOAD_PAGE21, true, 2),
+                    RELOC_A64_GOT_LO12 => (macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, 2),
+                    RELOC_A64_TLVP_PAGE21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true, 2),
+                    RELOC_A64_TLVP_LO12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false, 2),
+                    k => return Err(format!("unknown aarch64 Mach-O code reloc kind {k}")),
+                };
+                (
+                    RelocationFlags::MachO {
+                        r_type: rt,
+                        r_pcrel: pcrel,
+                        r_length: len,
+                    },
+                    cr.addend,
+                )
+            }
+        };
         obj.add_relocation(
             fn_sec,
             Relocation {
-                offset: fn_sec_off + (cr_off - span_start),
+                offset: rel_offset,
                 symbol: target_sym,
                 addend,
-                flags: RelocationFlags::Elf { r_type },
+                flags,
             },
         )
         .map_err(|e| format!("add text reloc failed: {e}"))?;
     }
 
-    // 7. Emit DWARF v4 debug sections (.debug_line, .debug_ranges, .debug_abbrev, .debug_info)
+    // 7. Emit DWARF v4 debug sections
     if let Some(meta) = debug_meta {
-        dwarf_eh::emit_dwarf_sections(&mut obj, res, &func_debug_infos, meta)?;
+        dwarf_eh::emit_dwarf_sections(&mut obj, format, res, &func_debug_infos, meta)?;
     }
 
-    // 8. Emit .eh_frame (CFI) + .gcc_except_table.<fn> (Itanium LSDA)
-    dwarf_eh::emit_eh_sections(&mut obj, res, &func_debug_infos, &mut |obj, pers_name| {
+    // 8. Emit .eh_frame / __TEXT,__eh_frame + LSDA
+    dwarf_eh::emit_eh_sections(&mut obj, format, res, &func_debug_infos, &mut |obj, pers_name| {
         get_or_add_extern(obj, &defined_sym_by_name, &mut extern_syms, pers_name, SymbolKind::Text)
     })?;
 
-    // Apply SHF_GNU_RETAIN on any section holding #[used] items so --gc-sections preserves them
+    // Apply retain / no-dead-strip flags on any section holding #[used] items
     for (sec_id, kind) in retain_secs {
         let sec = obj.section_mut(sec_id);
-        let base_flags = match kind {
-            SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-            SectionKind::ReadOnlyData => elf::SHF_ALLOC,
-            SectionKind::ReadOnlyDataWithRel => elf::SHF_ALLOC | elf::SHF_WRITE,
-            SectionKind::Tls | SectionKind::UninitializedTls => elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS,
-            _ => elf::SHF_ALLOC | elf::SHF_WRITE,
-        };
-        sec.flags = SectionFlags::Elf {
-            sh_flags: u64::from(base_flags | elf::SHF_GNU_RETAIN),
-        };
+        if is_macho {
+            let cur = match sec.flags {
+                SectionFlags::MachO { flags } => flags,
+                _ => match kind {
+                    SectionKind::Text => macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+                    _ => 0,
+                },
+            };
+            sec.flags = SectionFlags::MachO {
+                flags: cur | macho::S_ATTR_NO_DEAD_STRIP,
+            };
+        } else {
+            let base_flags = match kind {
+                SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
+                SectionKind::ReadOnlyData => elf::SHF_ALLOC,
+                SectionKind::ReadOnlyDataWithRel => elf::SHF_ALLOC | elf::SHF_WRITE,
+                SectionKind::Tls | SectionKind::UninitializedTls => elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS,
+                _ => elf::SHF_ALLOC | elf::SHF_WRITE,
+            };
+            sec.flags = SectionFlags::Elf {
+                sh_flags: u64::from(base_flags | elf::SHF_GNU_RETAIN),
+            };
+        }
     }
 
-    obj.write().map_err(|e| format!("ELF object write failed: {e}"))
+    obj.write().map_err(|e| format!("object write failed: {e}"))
 }

@@ -13,9 +13,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-linux-x86_64:
-    name: Package & Publish (x86_64-unknown-linux-gnu)
-    runs-on: ubuntu-24.04
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: so
+            self_hosted: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            ext: dylib
+            self_hosted: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: so
+            self_hosted: false
     steps:
       - name: Checkout rustc_codegen_ftlc
         uses: actions/checkout@v6
@@ -25,7 +41,8 @@ jobs:
         with:
           components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
 
-      - name: Download FTLC 0.5.7 (binary + source)
+      - name: Download FTLC 0.5.7 (binary + source for x86_64 Linux)
+        if: matrix.self_hosted
         run: |
           mkdir -p .ftlc-bin
           curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VERSION}/ftlc-x64-linux" \
@@ -33,37 +50,67 @@ jobs:
           chmod +x .ftlc-bin/ftlc
           git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
 
-      - name: Build libftlc_backend.so & workspace
+      - name: Clone FTLC 0.5.7 source (ARM64)
+        if: ${{ !matrix.self_hosted }}
+        run: |
+          git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
+
+      - name: Build backend & workspace (x86_64 self-hosted)
+        if: matrix.self_hosted
         run: |
           FTLC_BIN="$PWD/.ftlc-bin/ftlc" FTLC_SHARED_BIN="$PWD/.ftlc-bin/ftlc-shared" bash capi/build_backend.sh
+          RUSTC_WRAPPER="" cargo +nightly build --release --workspace
+
+      - name: Build backend & workspace (ARM64)
+        if: ${{ !matrix.self_hosted }}
+        run: |
+          bash capi/build_backend.sh
           RUSTC_WRAPPER="" cargo +nightly build --release --workspace
 
       - name: Verify release artifacts (0 DIFF)
         run: |
           bash scripts/run_all_tests.sh
 
-      - name: Stage tarball & SHA256SUMS
+      - name: Stage tarball
         run: |
-          PKG="rustc_codegen_ftlc-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          PKG="rustc_codegen_ftlc-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib"
           cp target/release/cargo-ftlc "dist/${PKG}/bin/"
-          cp target/release/librustc_codegen_ftlc.so "dist/${PKG}/lib/"
-          cp build/libftlc_backend.so "dist/${PKG}/lib/"
+          cp "target/release/librustc_codegen_ftlc.${{ matrix.ext }}" "dist/${PKG}/lib/"
+          cp "build/libftlc_backend.${{ matrix.ext }}" "dist/${PKG}/lib/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
           (
             cd dist
             tar -czf "${PKG}.tar.gz" "${PKG}"
-            sha256sum "${PKG}.tar.gz" > SHA256SUMS
           )
           ls -lh dist/
 
-      - name: Create GitHub Release
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/rustc_codegen_ftlc-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS & publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PKG="rustc_codegen_ftlc-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          cd dist
+          sha256sum rustc_codegen_ftlc-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
           gh release create "${GITHUB_REF_NAME}" \
-            "dist/${PKG}.tar.gz" \
-            "dist/SHA256SUMS" \
+            rustc_codegen_ftlc-*.tar.gz \
+            SHA256SUMS \
             --title "rustc_codegen_ftlc ${GITHUB_REF_NAME}" \
             --generate-notes

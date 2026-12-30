@@ -751,12 +751,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     FtlcTy::I64 => Some(2i64), // VToIntKind::MoveMaskPd
                     _ => None,
                 };
-                if let (Some(_vty), Some(kind)) = (self.native_vec_ty(al.size.bytes()), vtoint_kind) {
-                    let (a, _) = self.val_as_vec(av, al);
-                    let m32 = unsafe { (self.api.emit_vtoint)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, kind, a) };
-                    let res = self.coerce_int(m32, FtlcTy::I32, dt, false);
-                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, dt));
-                    return true;
+                if !self.cx.is_aarch64 {
+                    if let (Some(_vty), Some(kind)) = (self.native_vec_ty(al.size.bytes()), vtoint_kind) {
+                        let (a, _) = self.val_as_vec(av, al);
+                        let m32 = unsafe { (self.api.emit_vtoint)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, kind, a) };
+                        let res = self.coerce_int(m32, FtlcTy::I32, dt, false);
+                        self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, dt));
+                        return true;
+                    }
                 }
                 let ap = self.val_as_ptr(av, al);
                 let esz = ty_byte_size(et) as i64;
@@ -851,7 +853,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                 self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
                                 return true;
                             }
-                            if et == FtlcTy::I16 {
+                            if et == FtlcTy::I16 && !self.cx.is_aarch64 {
                                 // Pure-vector uniform-splat fast path + cold scalar fallback
                                 // (AVX2 has no per-lane variable vpsrawv/vpsrlwv/vpsllwv).
                                 let (a, _) = self.val_as_vec(av, al);
@@ -901,7 +903,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             }
                         }
                     }
-                    if name == "simd_mul" && !is_fp && (et == FtlcTy::I16 || (et == FtlcTy::I32 && self.cx.has_avx2)) {
+                    if !self.cx.is_aarch64 && name == "simd_mul" && !is_fp && (et == FtlcTy::I16 || (et == FtlcTy::I32 && self.cx.has_avx2)) {
                         let (a, _) = self.val_as_vec(av, al);
                         let (b, _) = self.val_as_vec(bv, bl);
                         let enc = if et == FtlcTy::I16 {
@@ -1209,28 +1211,30 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (bv, bl) = self.lower_operand(&args[1].node);
                 let (n, et, signed) = self.simd_info(al);
                 let is_sub = name == "simd_saturating_sub";
-                if let Some(vty) = self.native_vec_ty(al.size.bytes()) {
-                    let opc = match (is_sub, signed, et) {
-                        (true, false, FtlcTy::I8) => Some(0xD8i64),  // psubusb
-                        (true, false, FtlcTy::I16) => Some(0xD9i64), // psubusw
-                        (true, true, FtlcTy::I8) => Some(0xE8i64),   // psubsb
-                        (true, true, FtlcTy::I16) => Some(0xE9i64),  // psubsw
-                        (false, false, FtlcTy::I8) => Some(0xDCi64), // paddusb
-                        (false, false, FtlcTy::I16) => Some(0xDDi64),// paddusw
-                        (false, true, FtlcTy::I8) => Some(0xECi64),  // paddsb
-                        (false, true, FtlcTy::I16) => Some(0xEDi64), // paddsw
-                        _ => None,
-                    };
-                    if let Some(op) = opc {
-                        let (a, _) = self.val_as_vec(av, al);
-                        let (b, _) = self.val_as_vec(bv, bl);
-                        let ymm = if vty == FtlcTy::V256 { YMM3 } else { 0 };
-                        let ops = [a, b];
-                        let res = unsafe {
-                            (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, vty as u8, et as u8, op | ymm, ops.as_ptr(), 2)
+                if !self.cx.is_aarch64 {
+                    if let Some(vty) = self.native_vec_ty(al.size.bytes()) {
+                        let opc = match (is_sub, signed, et) {
+                            (true, false, FtlcTy::I8) => Some(0xD8i64),  // psubusb
+                            (true, false, FtlcTy::I16) => Some(0xD9i64), // psubusw
+                            (true, true, FtlcTy::I8) => Some(0xE8i64),   // psubsb
+                            (true, true, FtlcTy::I16) => Some(0xE9i64),  // psubsw
+                            (false, false, FtlcTy::I8) => Some(0xDCi64), // paddusb
+                            (false, false, FtlcTy::I16) => Some(0xDDi64),// paddusw
+                            (false, true, FtlcTy::I8) => Some(0xECi64),  // paddsb
+                            (false, true, FtlcTy::I16) => Some(0xEDi64), // paddsw
+                            _ => None,
                         };
-                        self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
-                        return true;
+                        if let Some(op) = opc {
+                            let (a, _) = self.val_as_vec(av, al);
+                            let (b, _) = self.val_as_vec(bv, bl);
+                            let ymm = if vty == FtlcTy::V256 { YMM3 } else { 0 };
+                            let ops = [a, b];
+                            let res = unsafe {
+                                (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, vty as u8, et as u8, op | ymm, ops.as_ptr(), 2)
+                            };
+                            self.emit_store(vty, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
+                            return true;
+                        }
                     }
                 }
                 let ap = self.val_as_ptr(av, al);
@@ -1274,6 +1278,32 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
                 true
             }
+            "simd_reduce_min" | "simd_reduce_max" => {
+                let is_max = name == "simd_reduce_max";
+                let (av, al) = self.lower_operand(&args[0].node);
+                let ap = self.val_as_ptr(av, al);
+                let (n, et, signed) = self.simd_info(al);
+                let esz = ty_byte_size(et) as i64;
+                let mut acc = self.emit_load(et, et, signed, ap, esz as u32);
+                let is_fp = abi::is_float_ty(et);
+                for i in 1..n {
+                    let lane = self.emit_load(et, et, signed, self.emit_ptr_add(ap, i as i64 * esz), esz as u32);
+                    acc = if is_fp {
+                        self.emit_binop(if is_max { BinOp::FMax } else { BinOp::FMin }, et, acc, lane)
+                    } else {
+                        let cmp_op = match (is_max, signed) {
+                            (true, true) => BinOp::Sgt,
+                            (true, false) => BinOp::Ugt,
+                            (false, true) => BinOp::Slt,
+                            (false, false) => BinOp::Ult,
+                        };
+                        let cond = self.emit_binop(cmp_op, FtlcTy::I32, lane, acc);
+                        unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, et as u8, cond, lane, acc) }
+                    };
+                }
+                self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(acc, et));
+                true
+            }
             "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_add_ordered" | "simd_reduce_add_unordered" => {
                 let (av, al) = self.lower_operand(&args[0].node);
                 let ap = self.val_as_ptr(av, al);
@@ -1297,17 +1327,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let is_all = name == "simd_reduce_all";
                 let (av, al) = self.lower_operand(&args[0].node);
                 let (n, et, _) = self.simd_info(al);
-                if let (Some(vty), FtlcTy::I8) = (self.native_vec_ty(al.size.bytes()), et) {
-                    let (a, _) = self.val_as_vec(av, al);
-                    let mask = unsafe { (self.api.emit_vtoint)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, 0, a) };
-                    let res32 = if is_all {
-                        let full = if vty == FtlcTy::V256 { -1i64 } else { 0xFFFFi64 };
-                        self.emit_binop(BinOp::Eq, FtlcTy::I32, mask, self.emit_const(FtlcTy::I32, full))
-                    } else {
-                        self.emit_binop(BinOp::Ne, FtlcTy::I32, mask, self.emit_const(FtlcTy::I32, 0))
-                    };
-                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res32, FtlcTy::I32));
-                    return true;
+                if !self.cx.is_aarch64 {
+                    if let (Some(vty), FtlcTy::I8) = (self.native_vec_ty(al.size.bytes()), et) {
+                        let (a, _) = self.val_as_vec(av, al);
+                        let mask = unsafe { (self.api.emit_vtoint)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, 0, a) };
+                        let res32 = if is_all {
+                            let full = if vty == FtlcTy::V256 { -1i64 } else { 0xFFFFi64 };
+                            self.emit_binop(BinOp::Eq, FtlcTy::I32, mask, self.emit_const(FtlcTy::I32, full))
+                        } else {
+                            self.emit_binop(BinOp::Ne, FtlcTy::I32, mask, self.emit_const(FtlcTy::I32, 0))
+                        };
+                        self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res32, FtlcTy::I32));
+                        return true;
+                    }
                 }
                 let ap = self.val_as_ptr(av, al);
                 let esz = ty_byte_size(et) as i64;
@@ -1458,7 +1490,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             let m = (self.api.emit_vsplat)(self.ftlc_fn, self.cur_bb, vty as u8, it as u8, 0, self.emit_const(it, am));
                             Some((self.api.emit_vbinop)(self.ftlc_fn, self.cur_bb, BinOp::And as u8, vty as u8, it as u8, a, m))
                         },
-                        ("simd_fsqrt", true) => unsafe {
+                        ("simd_fsqrt", true) if !self.cx.is_aarch64 => unsafe {
                             let pfx = if et == FtlcTy::F32 { 3i64 << 10 } else { 0 };
                             let ymm = if vty == FtlcTy::V256 { VOP_L256 | VOP_D256 | VOP_X256 } else { 0 };
                             let enc = 0x51i64 | pfx | VOP_UNARY | ymm;
@@ -1493,7 +1525,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (bv, bl) = self.lower_operand(&args[1].node);
                 let (n, et, signed) = self.simd_info(al);
                 let is_fp = abi::is_float_ty(et);
-                if is_fp && matches!(name, "simd_div" | "simd_fmin" | "simd_fmax") {
+                if !self.cx.is_aarch64 && is_fp && matches!(name, "simd_div" | "simd_fmin" | "simd_fmax") {
                     if let Some(vty) = self.native_vec_ty(al.size.bytes()) {
                         let (a, _) = self.val_as_vec(av, al);
                         let (b, _) = self.val_as_vec(bv, bl);
@@ -1563,7 +1595,988 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         args: &[Spanned<Operand<'tcx>>],
         dst: PlaceRef<'tcx>,
     ) -> bool {
+        if self.cx.is_aarch64 && sym.starts_with("llvm.x86.") {
+            return false;
+        }
+        if self.cx.is_aarch64 {
+            match sym {
+                "llvm.aarch64.hint" => {
+                    let z = self.emit_const(FtlcTy::I64, 0);
+                    unsafe {
+                        (self.api.emit_atomic)(
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            AtomicOp::Pause as u8,
+                            0,
+                            FtlcTy::None as u8,
+                            z,
+                            z,
+                            z,
+                        );
+                    }
+                    return true;
+                }
+                "llvm.aarch64.isb" | "llvm.aarch64.dsb" | "llvm.aarch64.dmb" => {
+                    unsafe {
+                        (self.api.emit_atomic)(
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            AtomicOp::Fence as u8,
+                            0,
+                            FtlcTy::None as u8,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.umaxp.v16i8" => {
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let mut out = Vec::with_capacity(16);
+                    for src in [ap, bp] {
+                        for i in 0..8i64 {
+                            let x = self.emit_load(FtlcTy::I8, FtlcTy::I8, false, self.emit_ptr_add(src, i * 2), 1);
+                            let y = self.emit_load(FtlcTy::I8, FtlcTy::I8, false, self.emit_ptr_add(src, i * 2 + 1), 1);
+                            let gt = self.emit_binop(BinOp::Ugt, FtlcTy::I32, x, y);
+                            let m = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I8 as u8, gt, x, y) };
+                            out.push(m);
+                        }
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(FtlcTy::I8, self.emit_ptr_add(dst.ptr, i as i64), v, 1);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.tbl1.v16i8" | "llvm.aarch64.neon.tbl1.v8i8" => {
+                    let n = if sym.ends_with(".v16i8") { 16i64 } else { 8i64 };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let tbl_buf = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 32, 16) };
+                    self.emit_memcopy(tbl_buf, ap, n, 8);
+                    let z64 = self.emit_const(FtlcTy::I64, 0);
+                    self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 16), z64, 8);
+                    self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 24), z64, 8);
+                    if n == 8 {
+                        self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 8), z64, 8);
+                    }
+                    let c_n = self.emit_const(FtlcTy::I32, n);
+                    let mut out = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        let idx_b = self.emit_load(FtlcTy::I8, FtlcTy::I8, false, self.emit_ptr_add(bp, i), 1);
+                        let idx32 = self.coerce_int(idx_b, FtlcTy::I8, FtlcTy::I32, false);
+                        let in_range = self.emit_binop(BinOp::Ult, FtlcTy::I32, idx32, c_n);
+                        let clamped = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, in_range, idx32, c_n) };
+                        let off = self.coerce_int(clamped, FtlcTy::I32, FtlcTy::I64, false);
+                        let p = self.emit_binop(BinOp::Add, FtlcTy::I64, tbl_buf, off);
+                        out.push(self.emit_load(FtlcTy::I8, FtlcTy::I8, false, p, 1));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(FtlcTy::I8, self.emit_ptr_add(dst.ptr, i as i64), v, 1);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.uaddlp.v8i16.v16i8"
+                | "llvm.aarch64.neon.uaddlp.v4i32.v8i16"
+                | "llvm.aarch64.neon.uaddlp.v2i64.v4i32"
+                | "llvm.aarch64.neon.uaddlp.v4i16.v8i8"
+                | "llvm.aarch64.neon.uaddlp.v2i32.v4i16"
+                | "llvm.aarch64.neon.saddlp.v8i16.v16i8"
+                | "llvm.aarch64.neon.saddlp.v4i32.v8i16"
+                | "llvm.aarch64.neon.saddlp.v2i64.v4i32"
+                | "llvm.aarch64.neon.saddlp.v4i16.v8i8"
+                | "llvm.aarch64.neon.saddlp.v2i32.v4i16" => {
+                    let signed = sym.contains(".saddlp.");
+                    let (lanes, st, dt, ssz, dsz) = if sym.ends_with(".v8i16.v16i8") {
+                        (8i64, FtlcTy::I8, FtlcTy::I16, 1i64, 2i64)
+                    } else if sym.ends_with(".v4i32.v8i16") {
+                        (4i64, FtlcTy::I16, FtlcTy::I32, 2i64, 4i64)
+                    } else if sym.ends_with(".v2i64.v4i32") {
+                        (2i64, FtlcTy::I32, FtlcTy::I64, 4i64, 8i64)
+                    } else if sym.ends_with(".v4i16.v8i8") {
+                        (4i64, FtlcTy::I8, FtlcTy::I16, 1i64, 2i64)
+                    } else {
+                        (2i64, FtlcTy::I16, FtlcTy::I32, 2i64, 4i64)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(st, st, signed, self.emit_ptr_add(ap, i * 2 * ssz), ssz as u32);
+                        let y = self.emit_load(st, st, signed, self.emit_ptr_add(ap, (i * 2 + 1) * ssz), ssz as u32);
+                        let xw = self.coerce_int(x, st, dt, signed);
+                        let yw = self.coerce_int(y, st, dt, signed);
+                        out.push(self.emit_binop(BinOp::Add, dt, xw, yw));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(dt, self.emit_ptr_add(dst.ptr, i as i64 * dsz), v, dsz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.crc32b"
+                | "llvm.aarch64.crc32h"
+                | "llvm.aarch64.crc32w"
+                | "llvm.aarch64.crc32x"
+                | "llvm.aarch64.crc32cb"
+                | "llvm.aarch64.crc32ch"
+                | "llvm.aarch64.crc32cw"
+                | "llvm.aarch64.crc32cx" => {
+                    let is_c = sym.contains(".crc32c");
+                    let poly = if is_c { 0x82F6_3B78i64 } else { 0xEDB8_8320i64 };
+                    let (nbits, val_mask) = match sym.as_bytes().last().copied().unwrap_or(b'w') {
+                        b'b' => (8i64, 0xFFi64),
+                        b'h' => (16i64, 0xFFFFi64),
+                        b'w' => (32i64, 0xFFFF_FFFFi64),
+                        _ => (64i64, -1i64),
+                    };
+                    let (cv, cl) = self.lower_operand(&args[0].node);
+                    let (vv, vl) = self.lower_operand(&args[1].node);
+                    let (ci, ct) = self.val_as_scalar(cv, cl);
+                    let (vi, vt) = self.val_as_scalar(vv, vl);
+                    let c64 = self.coerce_int(ci, ct, FtlcTy::I64, false);
+                    let v64 = self.coerce_int(vi, vt, FtlcTy::I64, false);
+                    let vm = if nbits == 64 {
+                        v64
+                    } else {
+                        self.emit_binop(BinOp::And, FtlcTy::I64, v64, self.emit_const(FtlcTy::I64, val_mask))
+                    };
+                    let init_acc = self.emit_binop(BinOp::Xor, FtlcTy::I64, c64, vm);
+                    let acc_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+                    let cnt_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 4, 4) };
+                    self.emit_store(FtlcTy::I64, acc_slot, init_acc, 8);
+                    self.emit_store(FtlcTy::I32, cnt_slot, self.emit_const(FtlcTy::I32, nbits), 4);
+                    let loop_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    let done_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, loop_bb) };
+                    self.cur_bb = loop_bb;
+                    let acc = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, acc_slot, 8);
+                    let lsb = self.emit_binop(BinOp::And, FtlcTy::I64, acc, self.emit_const(FtlcTy::I64, 1));
+                    let shr1 = self.emit_binop(BinOp::Shr, FtlcTy::I64, acc, self.emit_const(FtlcTy::I64, 1));
+                    let odd = self.emit_binop(BinOp::Ne, FtlcTy::I32, lsb, self.emit_const(FtlcTy::I64, 0));
+                    let tap = unsafe {
+                        (self.api.emit_select)(
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            FtlcTy::I64 as u8,
+                            odd,
+                            self.emit_const(FtlcTy::I64, poly),
+                            self.emit_const(FtlcTy::I64, 0),
+                        )
+                    };
+                    let next_acc = self.emit_binop(BinOp::Xor, FtlcTy::I64, shr1, tap);
+                    self.emit_store(FtlcTy::I64, acc_slot, next_acc, 8);
+                    let cnt = self.emit_load(FtlcTy::I32, FtlcTy::I32, false, cnt_slot, 4);
+                    let next_cnt = self.emit_binop(BinOp::Sub, FtlcTy::I32, cnt, self.emit_const(FtlcTy::I32, 1));
+                    self.emit_store(FtlcTy::I32, cnt_slot, next_cnt, 4);
+                    let more = self.emit_binop(BinOp::Ne, FtlcTy::I32, next_cnt, self.emit_const(FtlcTy::I32, 0));
+                    unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, more, loop_bb, done_bb) };
+                    self.cur_bb = done_bb;
+                    let final_acc = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, acc_slot, 8);
+                    let res32 = self.coerce_int(final_acc, FtlcTy::I64, FtlcTy::I32, false);
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res32, FtlcTy::I32));
+                    return true;
+                }
+                "llvm.aarch64.neon.sqxtn.v8i8"
+                | "llvm.aarch64.neon.sqxtn.v4i16"
+                | "llvm.aarch64.neon.sqxtn.v2i32"
+                | "llvm.aarch64.neon.uqxtn.v8i8"
+                | "llvm.aarch64.neon.uqxtn.v4i16"
+                | "llvm.aarch64.neon.uqxtn.v2i32"
+                | "llvm.aarch64.neon.sqxtun.v8i8"
+                | "llvm.aarch64.neon.sqxtun.v4i16"
+                | "llvm.aarch64.neon.sqxtun.v2i32" => {
+                    let src_signed = !sym.contains(".uqxtn.");
+                    let dst_signed = sym.contains(".sqxtn.");
+                    let (lanes, st, dt, ssz, dsz, lo, hi) = if sym.ends_with(".v8i8") {
+                        let (lo, hi) = if dst_signed { (i8::MIN as i64, i8::MAX as i64) } else { (0, u8::MAX as i64) };
+                        (8i64, FtlcTy::I16, FtlcTy::I8, 2i64, 1i64, lo, hi)
+                    } else if sym.ends_with(".v4i16") {
+                        let (lo, hi) = if dst_signed { (i16::MIN as i64, i16::MAX as i64) } else { (0, u16::MAX as i64) };
+                        (4i64, FtlcTy::I32, FtlcTy::I16, 4i64, 2i64, lo, hi)
+                    } else {
+                        let (lo, hi) = if dst_signed { (i32::MIN as i64, i32::MAX as i64) } else { (0, u32::MAX as i64) };
+                        (2i64, FtlcTy::I64, FtlcTy::I32, 8i64, 4i64, lo, hi)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let c_lo = self.emit_const(st, lo);
+                    let c_hi = self.emit_const(st, hi);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(st, st, src_signed, self.emit_ptr_add(ap, i * ssz), ssz as u32);
+                        let clamped = if src_signed {
+                            let lt_lo = self.emit_binop(BinOp::Slt, FtlcTy::I32, x, c_lo);
+                            let x1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, lt_lo, c_lo, x) };
+                            let gt_hi = self.emit_binop(BinOp::Sgt, FtlcTy::I32, x1, c_hi);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, gt_hi, c_hi, x1) }
+                        } else {
+                            let gt_hi = self.emit_binop(BinOp::Ugt, FtlcTy::I32, x, c_hi);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, gt_hi, c_hi, x) }
+                        };
+                        out.push(self.coerce_int(clamped, st, dt, false));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(dt, self.emit_ptr_add(dst.ptr, i as i64 * dsz), v, dsz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.srshl.v8i8"
+                | "llvm.aarch64.neon.srshl.v16i8"
+                | "llvm.aarch64.neon.srshl.v4i16"
+                | "llvm.aarch64.neon.srshl.v8i16"
+                | "llvm.aarch64.neon.srshl.v2i32"
+                | "llvm.aarch64.neon.srshl.v4i32"
+                | "llvm.aarch64.neon.srshl.v2i64"
+                | "llvm.aarch64.neon.urshl.v8i8"
+                | "llvm.aarch64.neon.urshl.v16i8"
+                | "llvm.aarch64.neon.urshl.v4i16"
+                | "llvm.aarch64.neon.urshl.v8i16"
+                | "llvm.aarch64.neon.urshl.v2i32"
+                | "llvm.aarch64.neon.urshl.v4i32"
+                | "llvm.aarch64.neon.urshl.v2i64"
+                | "llvm.aarch64.neon.sshl.v8i8"
+                | "llvm.aarch64.neon.sshl.v16i8"
+                | "llvm.aarch64.neon.sshl.v4i16"
+                | "llvm.aarch64.neon.sshl.v8i16"
+                | "llvm.aarch64.neon.sshl.v2i32"
+                | "llvm.aarch64.neon.sshl.v4i32"
+                | "llvm.aarch64.neon.sshl.v2i64"
+                | "llvm.aarch64.neon.ushl.v8i8"
+                | "llvm.aarch64.neon.ushl.v16i8"
+                | "llvm.aarch64.neon.ushl.v4i16"
+                | "llvm.aarch64.neon.ushl.v8i16"
+                | "llvm.aarch64.neon.ushl.v2i32"
+                | "llvm.aarch64.neon.ushl.v4i32"
+                | "llvm.aarch64.neon.ushl.v2i64" => {
+                    let rounding = sym.contains("rshl");
+                    let signed = sym.contains(".sshl.") || sym.contains(".srshl.");
+                    let (lanes, et, esz, width) = if sym.ends_with(".v8i8") {
+                        (8i64, FtlcTy::I8, 1i64, 8i64)
+                    } else if sym.ends_with(".v16i8") {
+                        (16i64, FtlcTy::I8, 1i64, 8i64)
+                    } else if sym.ends_with(".v4i16") {
+                        (4i64, FtlcTy::I16, 2i64, 16i64)
+                    } else if sym.ends_with(".v8i16") {
+                        (8i64, FtlcTy::I16, 2i64, 16i64)
+                    } else if sym.ends_with(".v2i32") {
+                        (2i64, FtlcTy::I32, 4i64, 32i64)
+                    } else if sym.ends_with(".v4i32") {
+                        (4i64, FtlcTy::I32, 4i64, 32i64)
+                    } else {
+                        (2i64, FtlcTy::I64, 8i64, 64i64)
+                    };
+                    let wt = if et == FtlcTy::I64 { FtlcTy::I64 } else { FtlcTy::I32 };
+                    let shr_op = if signed { BinOp::Sar } else { BinOp::Shr };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let c_zero_i32 = self.emit_const(FtlcTy::I32, 0);
+                    let c_zero_w = self.emit_const(wt, 0);
+                    let c_one_w = self.emit_const(wt, 1);
+                    let c_w_i32 = self.emit_const(FtlcTy::I32, width);
+                    let c_wm1_w = self.emit_const(wt, width - 1);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let a_l = self.emit_load(et, et, signed, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let b_l = self.emit_load(et, et, false, self.emit_ptr_add(bp, i * esz), esz as u32);
+                        let x = self.coerce_int(a_l, et, wt, signed);
+                        let s_i8 = self.coerce_int(b_l, et, FtlcTy::I8, false);
+                        let s = self.coerce_int(s_i8, FtlcTy::I8, FtlcTy::I32, true);
+                        // Left shift path (s >= 0)
+                        let sh_l_w = self.coerce_int(s, FtlcTy::I32, wt, false);
+                        let sh_l_safe = unsafe {
+                            let ok = self.emit_binop(BinOp::Ult, FtlcTy::I32, s, c_w_i32);
+                            (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, ok, sh_l_w, c_zero_w)
+                        };
+                        let shifted_l = self.emit_binop(BinOp::Shl, wt, x, sh_l_safe);
+                        let in_l = self.emit_binop(BinOp::Ult, FtlcTy::I32, s, c_w_i32);
+                        let res_l = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, in_l, shifted_l, c_zero_w) };
+                        // Right shift path (s < 0)
+                        let r = self.emit_binop(BinOp::Sub, FtlcTy::I32, c_zero_i32, s);
+                        let rm1 = self.emit_binop(BinOp::Sub, FtlcTy::I32, r, self.emit_const(FtlcTy::I32, 1));
+                        let r_w = self.coerce_int(r, FtlcTy::I32, wt, false);
+                        let rm1_w = self.coerce_int(rm1, FtlcTy::I32, wt, false);
+                        let r_lt_w = self.emit_binop(BinOp::Ult, FtlcTy::I32, r, c_w_i32);
+                        let r_safe = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, r_lt_w, r_w, c_wm1_w) };
+                        let base_r = self.emit_binop(shr_op, wt, x, r_safe);
+                        let res_r = if rounding {
+                            let rm1_lt_w = self.emit_binop(BinOp::Ult, FtlcTy::I32, rm1, c_w_i32);
+                            let rm1_safe = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, rm1_lt_w, rm1_w, c_wm1_w) };
+                            let rbit = self.emit_binop(BinOp::And, wt, self.emit_binop(shr_op, wt, x, rm1_safe), c_one_w);
+                            let rounded = self.emit_binop(BinOp::Add, wt, base_r, rbit);
+                            let eq_w_val = if signed {
+                                c_zero_w
+                            } else {
+                                let msb = self.emit_binop(BinOp::Shr, wt, x, c_wm1_w);
+                                self.emit_binop(BinOp::And, wt, msb, c_one_w)
+                            };
+                            let is_eq_w = self.emit_binop(BinOp::Eq, FtlcTy::I32, r, c_w_i32);
+                            let ge_res = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, is_eq_w, eq_w_val, c_zero_w) };
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, r_lt_w, rounded, ge_res) }
+                        } else {
+                            let ge_res = if signed {
+                                self.emit_binop(BinOp::Sar, wt, x, c_wm1_w)
+                            } else {
+                                c_zero_w
+                            };
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, r_lt_w, base_r, ge_res) }
+                        };
+                        let is_left = self.emit_binop(BinOp::Sge, FtlcTy::I32, s, c_zero_i32);
+                        let res_w = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, wt as u8, is_left, res_l, res_r) };
+                        out.push(if et == wt { res_w } else { self.coerce_int(res_w, wt, et, false) });
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.fmin.v2f32"
+                | "llvm.aarch64.neon.fmin.v4f32"
+                | "llvm.aarch64.neon.fmin.v2f64"
+                | "llvm.aarch64.neon.fmax.v2f32"
+                | "llvm.aarch64.neon.fmax.v4f32"
+                | "llvm.aarch64.neon.fmax.v2f64"
+                | "llvm.aarch64.neon.fminnm.v2f32"
+                | "llvm.aarch64.neon.fminnm.v4f32"
+                | "llvm.aarch64.neon.fminnm.v2f64"
+                | "llvm.aarch64.neon.fmaxnm.v2f32"
+                | "llvm.aarch64.neon.fmaxnm.v4f32"
+                | "llvm.aarch64.neon.fmaxnm.v2f64" => {
+                    let is_max = sym.contains(".fmax");
+                    let is_nm = sym.contains("nm.");
+                    let is_f64 = sym.ends_with(".v2f64");
+                    let (lanes, et, esz) = if is_f64 {
+                        (2i64, FtlcTy::F64, 8i64)
+                    } else if sym.contains(".v4f32") {
+                        (4i64, FtlcTy::F32, 4i64)
+                    } else {
+                        (2i64, FtlcTy::F32, 4i64)
+                    };
+                    let cname = match (is_max, is_f64) {
+                        (false, false) => "fminf",
+                        (false, true) => "fmin",
+                        (true, false) => "fmaxf",
+                        (true, true) => "fmax",
+                    };
+                    let f = self.cx.get_or_declare_extern_c(cname, et, &[et, et]);
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(et, et, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let y = self.emit_load(et, et, false, self.emit_ptr_add(bp, i * esz), esz as u32);
+                        let m = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, et as u8, [x, y].as_ptr(), 2) };
+                        let r = if is_nm {
+                            m
+                        } else {
+                            let x_nan = self.emit_binop(BinOp::FNe, FtlcTy::I32, x, x);
+                            let y_nan = self.emit_binop(BinOp::FNe, FtlcTy::I32, y, y);
+                            let any_nan = self.emit_binop(BinOp::Or, FtlcTy::I32, x_nan, y_nan);
+                            let sum = self.emit_binop(BinOp::FAdd, et, x, y);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, et as u8, any_nan, sum, m) }
+                        };
+                        out.push(r);
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.sqshrun.v8i8"
+                | "llvm.aarch64.neon.sqshrun.v4i16"
+                | "llvm.aarch64.neon.sqshrun.v2i32"
+                | "llvm.aarch64.neon.sqrshrun.v8i8"
+                | "llvm.aarch64.neon.sqrshrun.v4i16"
+                | "llvm.aarch64.neon.sqrshrun.v2i32"
+                | "llvm.aarch64.neon.sqshrn.v8i8"
+                | "llvm.aarch64.neon.sqshrn.v4i16"
+                | "llvm.aarch64.neon.sqshrn.v2i32"
+                | "llvm.aarch64.neon.uqshrn.v8i8"
+                | "llvm.aarch64.neon.uqshrn.v4i16"
+                | "llvm.aarch64.neon.uqshrn.v2i32"
+                | "llvm.aarch64.neon.sqrshrn.v8i8"
+                | "llvm.aarch64.neon.sqrshrn.v4i16"
+                | "llvm.aarch64.neon.sqrshrn.v2i32"
+                | "llvm.aarch64.neon.uqrshrn.v8i8"
+                | "llvm.aarch64.neon.uqrshrn.v4i16"
+                | "llvm.aarch64.neon.uqrshrn.v2i32" => {
+                    let src_signed = !sym.contains(".uq");
+                    let dst_signed = sym.contains(".sqshrn.") || sym.contains(".sqrshrn.");
+                    let rounding = sym.contains("rshrn") || sym.contains("rshrun");
+                    let shr_op = if src_signed { BinOp::Sar } else { BinOp::Shr };
+                    let (lanes, st, dt, ssz, dsz, lo, hi) = if sym.ends_with(".v8i8") {
+                        let (lo, hi) = if dst_signed { (i8::MIN as i64, i8::MAX as i64) } else { (0, u8::MAX as i64) };
+                        (8i64, FtlcTy::I16, FtlcTy::I8, 2i64, 1i64, lo, hi)
+                    } else if sym.ends_with(".v4i16") {
+                        let (lo, hi) = if dst_signed { (i16::MIN as i64, i16::MAX as i64) } else { (0, u16::MAX as i64) };
+                        (4i64, FtlcTy::I32, FtlcTy::I16, 4i64, 2i64, lo, hi)
+                    } else {
+                        let (lo, hi) = if dst_signed { (i32::MIN as i64, i32::MAX as i64) } else { (0, u32::MAX as i64) };
+                        (2i64, FtlcTy::I64, FtlcTy::I32, 8i64, 4i64, lo, hi)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (iv, il) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let (ii, it) = self.val_as_scalar(iv, il);
+                    let imm = self.coerce_int(ii, it, st, false);
+                    let imm_m1 = self.emit_binop(BinOp::Sub, st, imm, self.emit_const(st, 1));
+                    let c_one = self.emit_const(st, 1);
+                    let c_lo = self.emit_const(st, lo);
+                    let c_hi = self.emit_const(st, hi);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(st, st, src_signed, self.emit_ptr_add(ap, i * ssz), ssz as u32);
+                        let base = self.emit_binop(shr_op, st, x, imm);
+                        let val = if rounding {
+                            let rbit = self.emit_binop(BinOp::And, st, self.emit_binop(shr_op, st, x, imm_m1), c_one);
+                            self.emit_binop(BinOp::Add, st, base, rbit)
+                        } else {
+                            base
+                        };
+                        let clamped = if src_signed {
+                            let lt_lo = self.emit_binop(BinOp::Slt, FtlcTy::I32, val, c_lo);
+                            let v1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, lt_lo, c_lo, val) };
+                            let gt_hi = self.emit_binop(BinOp::Sgt, FtlcTy::I32, v1, c_hi);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, gt_hi, c_hi, v1) }
+                        } else {
+                            let gt_hi = self.emit_binop(BinOp::Ugt, FtlcTy::I32, val, c_hi);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, st as u8, gt_hi, c_hi, val) }
+                        };
+                        out.push(self.coerce_int(clamped, st, dt, false));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(dt, self.emit_ptr_add(dst.ptr, i as i64 * dsz), v, dsz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.rshrn.v8i8"
+                | "llvm.aarch64.neon.rshrn.v4i16"
+                | "llvm.aarch64.neon.rshrn.v2i32" => {
+                    let (lanes, st, dt, ssz, dsz) = if sym.ends_with(".v8i8") {
+                        (8i64, FtlcTy::I16, FtlcTy::I8, 2i64, 1i64)
+                    } else if sym.ends_with(".v4i16") {
+                        (4i64, FtlcTy::I32, FtlcTy::I16, 4i64, 2i64)
+                    } else {
+                        (2i64, FtlcTy::I64, FtlcTy::I32, 8i64, 4i64)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (iv, il) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let (ii, it) = self.val_as_scalar(iv, il);
+                    let imm = self.coerce_int(ii, it, st, false);
+                    let imm_m1 = self.emit_binop(BinOp::Sub, st, imm, self.emit_const(st, 1));
+                    let c_one = self.emit_const(st, 1);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(st, st, false, self.emit_ptr_add(ap, i * ssz), ssz as u32);
+                        let base = self.emit_binop(BinOp::Shr, st, x, imm);
+                        let rbit = self.emit_binop(BinOp::And, st, self.emit_binop(BinOp::Shr, st, x, imm_m1), c_one);
+                        let rounded = self.emit_binop(BinOp::Add, st, base, rbit);
+                        out.push(self.coerce_int(rounded, st, dt, false));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(dt, self.emit_ptr_add(dst.ptr, i as i64 * dsz), v, dsz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.addp.v8i8"
+                | "llvm.aarch64.neon.addp.v16i8"
+                | "llvm.aarch64.neon.addp.v4i16"
+                | "llvm.aarch64.neon.addp.v8i16"
+                | "llvm.aarch64.neon.addp.v2i32"
+                | "llvm.aarch64.neon.addp.v4i32"
+                | "llvm.aarch64.neon.addp.v2i64" => {
+                    let (lanes, et, esz) = if sym.ends_with(".v8i8") {
+                        (8i64, FtlcTy::I8, 1i64)
+                    } else if sym.ends_with(".v16i8") {
+                        (16i64, FtlcTy::I8, 1i64)
+                    } else if sym.ends_with(".v4i16") {
+                        (4i64, FtlcTy::I16, 2i64)
+                    } else if sym.ends_with(".v8i16") {
+                        (8i64, FtlcTy::I16, 2i64)
+                    } else if sym.ends_with(".v2i32") {
+                        (2i64, FtlcTy::I32, 4i64)
+                    } else if sym.ends_with(".v4i32") {
+                        (4i64, FtlcTy::I32, 4i64)
+                    } else {
+                        (2i64, FtlcTy::I64, 8i64)
+                    };
+                    let half = lanes / 2;
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for src in [ap, bp] {
+                        for i in 0..half {
+                            let x = self.emit_load(et, et, false, self.emit_ptr_add(src, i * 2 * esz), esz as u32);
+                            let y = self.emit_load(et, et, false, self.emit_ptr_add(src, (i * 2 + 1) * esz), esz as u32);
+                            out.push(self.emit_binop(BinOp::Add, et, x, y));
+                        }
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.pmull64" => {
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let (ai, at) = self.val_as_scalar(av, al);
+                    let (bi, bt) = self.val_as_scalar(bv, bl);
+                    let a64 = self.coerce_int(ai, at, FtlcTy::I64, false);
+                    let b64 = self.coerce_int(bi, bt, FtlcTy::I64, false);
+                    let lo_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+                    let hi_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+                    let i_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 4, 4) };
+                    let z64 = self.emit_const(FtlcTy::I64, 0);
+                    let z32 = self.emit_const(FtlcTy::I32, 0);
+                    self.emit_store(FtlcTy::I64, lo_slot, z64, 8);
+                    self.emit_store(FtlcTy::I64, hi_slot, z64, 8);
+                    self.emit_store(FtlcTy::I32, i_slot, z32, 4);
+                    let loop_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    let done_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, loop_bb) };
+                    self.cur_bb = loop_bb;
+                    let i32v = self.emit_load(FtlcTy::I32, FtlcTy::I32, false, i_slot, 4);
+                    let i64v = self.coerce_int(i32v, FtlcTy::I32, FtlcTy::I64, false);
+                    let b_sh = self.emit_binop(BinOp::Shr, FtlcTy::I64, b64, i64v);
+                    let bit = self.emit_binop(BinOp::And, FtlcTy::I64, b_sh, self.emit_const(FtlcTy::I64, 1));
+                    let bit_set = self.emit_binop(BinOp::Ne, FtlcTy::I32, bit, z64);
+                    let a_lo = self.emit_binop(BinOp::Shl, FtlcTy::I64, a64, i64v);
+                    let lo_add = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, bit_set, a_lo, z64) };
+                    let lo = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, lo_slot, 8);
+                    self.emit_store(FtlcTy::I64, lo_slot, self.emit_binop(BinOp::Xor, FtlcTy::I64, lo, lo_add), 8);
+                    let i_nz = self.emit_binop(BinOp::Ne, FtlcTy::I32, i32v, z32);
+                    let rsh_raw = self.emit_binop(BinOp::Sub, FtlcTy::I64, self.emit_const(FtlcTy::I64, 64), i64v);
+                    let rsh_safe = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, i_nz, rsh_raw, z64) };
+                    let a_hi = self.emit_binop(BinOp::Shr, FtlcTy::I64, a64, rsh_safe);
+                    let hi_cond = self.emit_binop(BinOp::And, FtlcTy::I32, bit_set, i_nz);
+                    let hi_add = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, hi_cond, a_hi, z64) };
+                    let hi = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, hi_slot, 8);
+                    self.emit_store(FtlcTy::I64, hi_slot, self.emit_binop(BinOp::Xor, FtlcTy::I64, hi, hi_add), 8);
+                    let next_i = self.emit_binop(BinOp::Add, FtlcTy::I32, i32v, self.emit_const(FtlcTy::I32, 1));
+                    self.emit_store(FtlcTy::I32, i_slot, next_i, 4);
+                    let more = self.emit_binop(BinOp::Ult, FtlcTy::I32, next_i, self.emit_const(FtlcTy::I32, 64));
+                    unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, more, loop_bb, done_bb) };
+                    self.cur_bb = done_bb;
+                    let res_lo = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, lo_slot, 8);
+                    let res_hi = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, hi_slot, 8);
+                    self.emit_store(FtlcTy::I64, dst.ptr, res_lo, 8);
+                    self.emit_store(FtlcTy::I64, self.emit_ptr_add(dst.ptr, 8), res_hi, 8);
+                    return true;
+                }
+                "llvm.aarch64.neon.frecpe.v2f32"
+                | "llvm.aarch64.neon.frecpe.v4f32"
+                | "llvm.aarch64.neon.frecpe.v2f64"
+                | "llvm.aarch64.neon.frsqrte.v2f32"
+                | "llvm.aarch64.neon.frsqrte.v4f32"
+                | "llvm.aarch64.neon.frsqrte.v2f64" => {
+                    let is_rsqrt = sym.contains(".frsqrte.");
+                    let is_f64 = sym.ends_with(".v2f64");
+                    let (lanes, et, esz) = if is_f64 {
+                        (2i64, FtlcTy::F64, 8i64)
+                    } else if sym.contains(".v4f32") {
+                        (4i64, FtlcTy::F32, 4i64)
+                    } else {
+                        (2i64, FtlcTy::F32, 4i64)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let one = self.emit_fconst(et, 1.0);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(et, et, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let denom = if is_rsqrt { self.emit_unop(UnOp::FSqrt, et, x) } else { x };
+                        out.push(self.emit_binop(BinOp::FDiv, et, one, denom));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.frecps.v2f32"
+                | "llvm.aarch64.neon.frecps.v4f32"
+                | "llvm.aarch64.neon.frecps.v2f64"
+                | "llvm.aarch64.neon.frsqrts.v2f32"
+                | "llvm.aarch64.neon.frsqrts.v4f32"
+                | "llvm.aarch64.neon.frsqrts.v2f64" => {
+                    let is_rsqrt = sym.contains(".frsqrts.");
+                    let is_f64 = sym.ends_with(".v2f64");
+                    let (lanes, et, esz) = if is_f64 {
+                        (2i64, FtlcTy::F64, 8i64)
+                    } else if sym.contains(".v4f32") {
+                        (4i64, FtlcTy::F32, 4i64)
+                    } else {
+                        (2i64, FtlcTy::F32, 4i64)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let k = self.emit_fconst(et, if is_rsqrt { 3.0 } else { 2.0 });
+                    let half = self.emit_fconst(et, 0.5);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(et, et, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let y = self.emit_load(et, et, false, self.emit_ptr_add(bp, i * esz), esz as u32);
+                        let prod = self.emit_binop(BinOp::FMul, et, x, y);
+                        let diff = self.emit_binop(BinOp::FSub, et, k, prod);
+                        out.push(if is_rsqrt { self.emit_binop(BinOp::FMul, et, diff, half) } else { diff });
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.fcvtau.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtau.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtau.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtas.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtas.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtas.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtnu.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtnu.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtnu.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtns.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtns.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtns.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtmu.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtmu.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtmu.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtms.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtms.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtms.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtpu.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtpu.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtpu.v2i64.v2f64"
+                | "llvm.aarch64.neon.fcvtps.v2i32.v2f32"
+                | "llvm.aarch64.neon.fcvtps.v4i32.v4f32"
+                | "llvm.aarch64.neon.fcvtps.v2i64.v2f64" => {
+                    let is_f64 = sym.ends_with(".v2f64");
+                    let is_signed = sym.contains("as.") || sym.contains("ns.") || sym.contains("ms.") || sym.contains("ps.");
+                    let (lanes, ft, it, esz) = if is_f64 {
+                        (2i64, FtlcTy::F64, FtlcTy::I64, 8i64)
+                    } else if sym.contains(".v4f32") {
+                        (4i64, FtlcTy::F32, FtlcTy::I32, 4i64)
+                    } else {
+                        (2i64, FtlcTy::F32, FtlcTy::I32, 4i64)
+                    };
+                    let cname = if sym.contains(".fcvta") {
+                        if is_f64 { "round" } else { "roundf" }
+                    } else if sym.contains(".fcvtn") {
+                        if is_f64 { "rint" } else { "rintf" }
+                    } else if sym.contains(".fcvtm") {
+                        if is_f64 { "floor" } else { "floorf" }
+                    } else {
+                        if is_f64 { "ceil" } else { "ceilf" }
+                    };
+                    let rf = self.cx.get_or_declare_extern_c(cname, ft, &[ft]);
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let zero_f = self.emit_fconst(ft, 0.0);
+                    let zero_i = self.emit_const(FtlcTy::I64, 0);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(ft, ft, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let v = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, rf, ft as u8, [x].as_ptr(), 1) };
+                        let is_nan = self.emit_binop(BinOp::FNe, FtlcTy::I32, v, v);
+                        let res64 = if !is_signed {
+                            let max_f = self.emit_fconst(ft, if is_f64 { 18446744073709551616.0 } else { 4294967296.0 });
+                            let le_zero = self.emit_binop(BinOp::FLe, FtlcTy::I32, v, zero_f);
+                            let ge_max = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, max_f);
+                            let raw = if is_f64 {
+                                let half_f = self.emit_fconst(ft, 9223372036854775808.0);
+                                let ge_half = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, half_f);
+                                let lo_i = self.emit_unop(UnOp::FToSI, FtlcTy::I64, v);
+                                let sub_v = self.emit_binop(BinOp::FSub, ft, v, half_f);
+                                let hi_i = self.emit_binop(
+                                    BinOp::Xor,
+                                    FtlcTy::I64,
+                                    self.emit_unop(UnOp::FToSI, FtlcTy::I64, sub_v),
+                                    self.emit_const(FtlcTy::I64, i64::MIN),
+                                );
+                                unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_half, hi_i, lo_i) }
+                            } else {
+                                self.emit_unop(UnOp::FToSI, FtlcTy::I64, v)
+                            };
+                            let max_i = self.emit_const(FtlcTy::I64, if is_f64 { -1i64 } else { u32::MAX as i64 });
+                            let c_max = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_max, max_i, raw) };
+                            let c_zero = self.emit_binop(BinOp::Or, FtlcTy::I32, is_nan, le_zero);
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, c_zero, zero_i, c_max) }
+                        } else {
+                            let (min_f, max_f, min_i, max_i) = if is_f64 {
+                                (-9223372036854775808.0, 9223372036854775808.0, i64::MIN, i64::MAX)
+                            } else {
+                                (-2147483648.0, 2147483648.0, i32::MIN as i64, i32::MAX as i64)
+                            };
+                            let le_min = self.emit_binop(BinOp::FLe, FtlcTy::I32, v, self.emit_fconst(ft, min_f));
+                            let ge_max = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, self.emit_fconst(ft, max_f));
+                            let raw = self.emit_unop(UnOp::FToSI, FtlcTy::I64, v);
+                            let c1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, le_min, self.emit_const(FtlcTy::I64, min_i), raw) };
+                            let c2 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_max, self.emit_const(FtlcTy::I64, max_i), c1) };
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_nan, zero_i, c2) }
+                        };
+                        out.push(if it == FtlcTy::I64 { res64 } else { self.coerce_int(res64, FtlcTy::I64, it, false) });
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(it, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.sqrdmlsh.v4i16"
+                | "llvm.aarch64.neon.sqrdmlsh.v8i16"
+                | "llvm.aarch64.neon.sqrdmlah.v4i16"
+                | "llvm.aarch64.neon.sqrdmlah.v8i16" => {
+                    let is_sub = sym.contains(".sqrdmlsh.");
+                    let lanes = if sym.ends_with(".v8i16") { 8i64 } else { 4i64 };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let (cv, cl) = self.lower_operand(&args[2].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let cp = self.val_as_ptr(cv, cl);
+                    let c_sh = self.emit_const(FtlcTy::I64, 16);
+                    let c_one = self.emit_const(FtlcTy::I64, 1);
+                    let c_rnd = self.emit_const(FtlcTy::I64, 1 << 15);
+                    let c_lo = self.emit_const(FtlcTy::I64, i16::MIN as i64);
+                    let c_hi = self.emit_const(FtlcTy::I64, i16::MAX as i64);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let a = self.emit_load(FtlcTy::I16, FtlcTy::I16, true, self.emit_ptr_add(ap, i * 2), 2);
+                        let b = self.emit_load(FtlcTy::I16, FtlcTy::I16, true, self.emit_ptr_add(bp, i * 2), 2);
+                        let c = self.emit_load(FtlcTy::I16, FtlcTy::I16, true, self.emit_ptr_add(cp, i * 2), 2);
+                        let a64 = self.emit_binop(BinOp::Shl, FtlcTy::I64, self.coerce_int(a, FtlcTy::I16, FtlcTy::I64, true), c_sh);
+                        let b64 = self.coerce_int(b, FtlcTy::I16, FtlcTy::I64, true);
+                        let c64 = self.coerce_int(c, FtlcTy::I16, FtlcTy::I64, true);
+                        let bc2 = self.emit_binop(BinOp::Shl, FtlcTy::I64, self.emit_binop(BinOp::Mul, FtlcTy::I64, b64, c64), c_one);
+                        let acc = self.emit_binop(if is_sub { BinOp::Sub } else { BinOp::Add }, FtlcTy::I64, a64, bc2);
+                        let acc_r = self.emit_binop(BinOp::Add, FtlcTy::I64, acc, c_rnd);
+                        let q = self.emit_binop(BinOp::Sar, FtlcTy::I64, acc_r, c_sh);
+                        let lt = self.emit_binop(BinOp::Slt, FtlcTy::I32, q, c_lo);
+                        let q1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, lt, c_lo, q) };
+                        let gt = self.emit_binop(BinOp::Sgt, FtlcTy::I32, q1, c_hi);
+                        let q2 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, gt, c_hi, q1) };
+                        out.push(self.coerce_int(q2, FtlcTy::I64, FtlcTy::I16, false));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(FtlcTy::I16, self.emit_ptr_add(dst.ptr, i as i64 * 2), v, 2);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.sqrdmlsh.v2i32"
+                | "llvm.aarch64.neon.sqrdmlsh.v4i32"
+                | "llvm.aarch64.neon.sqrdmlah.v2i32"
+                | "llvm.aarch64.neon.sqrdmlah.v4i32" => {
+                    let is_sub = sym.contains(".sqrdmlsh.");
+                    let lanes = if sym.ends_with(".v4i32") { 4i64 } else { 2i64 };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let (cv, cl) = self.lower_operand(&args[2].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let cp = self.val_as_ptr(cv, cl);
+                    let c_min = self.emit_const(FtlcTy::I32, i32::MIN as i64);
+                    let c_max = self.emit_const(FtlcTy::I32, i32::MAX as i64);
+                    let c_lo64 = self.emit_const(FtlcTy::I64, i32::MIN as i64);
+                    let c_hi64 = self.emit_const(FtlcTy::I64, i32::MAX as i64);
+                    let c_one = self.emit_const(FtlcTy::I64, 1);
+                    let c_sh = self.emit_const(FtlcTy::I64, 32);
+                    let c_rnd = self.emit_const(FtlcTy::I64, 1i64 << 31);
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let a = self.emit_load(FtlcTy::I32, FtlcTy::I32, true, self.emit_ptr_add(ap, i * 4), 4);
+                        let b = self.emit_load(FtlcTy::I32, FtlcTy::I32, true, self.emit_ptr_add(bp, i * 4), 4);
+                        let c = self.emit_load(FtlcTy::I32, FtlcTy::I32, true, self.emit_ptr_add(cp, i * 4), 4);
+                        let bw = self.coerce_int(b, FtlcTy::I32, FtlcTy::I64, true);
+                        let cw = self.coerce_int(c, FtlcTy::I32, FtlcTy::I64, true);
+                        let doubled = self.emit_binop(BinOp::Shl, FtlcTy::I64, self.emit_binop(BinOp::Mul, FtlcTy::I64, bw, cw), c_one);
+                        let hiw = self.emit_binop(BinOp::Sar, FtlcTy::I64, self.emit_binop(BinOp::Add, FtlcTy::I64, doubled, c_rnd), c_sh);
+                        let hi_raw = self.coerce_int(hiw, FtlcTy::I64, FtlcTy::I32, true);
+                        let both_min = self.emit_binop(
+                            BinOp::And,
+                            FtlcTy::I32,
+                            self.emit_binop(BinOp::Eq, FtlcTy::I32, b, c_min),
+                            self.emit_binop(BinOp::Eq, FtlcTy::I32, c, c_min),
+                        );
+                        let hi32 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, both_min, c_max, hi_raw) };
+                        let aw = self.coerce_int(a, FtlcTy::I32, FtlcTy::I64, true);
+                        let hw = self.coerce_int(hi32, FtlcTy::I32, FtlcTy::I64, true);
+                        let res64 = self.emit_binop(if is_sub { BinOp::Sub } else { BinOp::Add }, FtlcTy::I64, aw, hw);
+                        let lt = self.emit_binop(BinOp::Slt, FtlcTy::I32, res64, c_lo64);
+                        let r1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, lt, c_lo64, res64) };
+                        let gt = self.emit_binop(BinOp::Sgt, FtlcTy::I32, r1, c_hi64);
+                        let r2 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, gt, c_hi64, r1) };
+                        out.push(self.coerce_int(r2, FtlcTy::I64, FtlcTy::I32, false));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(FtlcTy::I32, self.emit_ptr_add(dst.ptr, i as i64 * 4), v, 4);
+                    }
+                    return true;
+                }
+                "llvm.aarch64.neon.sqdmulh.v2i32"
+                | "llvm.aarch64.neon.sqdmulh.v4i32"
+                | "llvm.aarch64.neon.sqdmulh.v4i16"
+                | "llvm.aarch64.neon.sqdmulh.v8i16"
+                | "llvm.aarch64.neon.sqrdmulh.v2i32"
+                | "llvm.aarch64.neon.sqrdmulh.v4i32"
+                | "llvm.aarch64.neon.sqrdmulh.v4i16"
+                | "llvm.aarch64.neon.sqrdmulh.v8i16" => {
+                    let rounding = sym.contains(".sqrdmulh.");
+                    let (lanes, et, wt, esz, shift, min_val, max_val) = if sym.ends_with(".v2i32") {
+                        (2i64, FtlcTy::I32, FtlcTy::I64, 4i64, 32i64, i32::MIN as i64, i32::MAX as i64)
+                    } else if sym.ends_with(".v4i32") {
+                        (4i64, FtlcTy::I32, FtlcTy::I64, 4i64, 32i64, i32::MIN as i64, i32::MAX as i64)
+                    } else if sym.ends_with(".v4i16") {
+                        (4i64, FtlcTy::I16, FtlcTy::I32, 2i64, 16i64, i16::MIN as i64, i16::MAX as i64)
+                    } else {
+                        (8i64, FtlcTy::I16, FtlcTy::I32, 2i64, 16i64, i16::MIN as i64, i16::MAX as i64)
+                    };
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (bv, bl) = self.lower_operand(&args[1].node);
+                    let ap = self.val_as_ptr(av, al);
+                    let bp = self.val_as_ptr(bv, bl);
+                    let c_min = self.emit_const(et, min_val);
+                    let c_max = self.emit_const(et, max_val);
+                    let c_one = self.emit_const(wt, 1);
+                    let c_sh = self.emit_const(wt, shift);
+                    let c_rnd = self.emit_const(wt, 1i64 << (shift - 1));
+                    let mut out = Vec::with_capacity(lanes as usize);
+                    for i in 0..lanes {
+                        let x = self.emit_load(et, et, true, self.emit_ptr_add(ap, i * esz), esz as u32);
+                        let y = self.emit_load(et, et, true, self.emit_ptr_add(bp, i * esz), esz as u32);
+                        let xw = self.coerce_int(x, et, wt, true);
+                        let yw = self.coerce_int(y, et, wt, true);
+                        let prod = self.emit_binop(BinOp::Mul, wt, xw, yw);
+                        let doubled = self.emit_binop(BinOp::Shl, wt, prod, c_one);
+                        let val_w = if rounding { self.emit_binop(BinOp::Add, wt, doubled, c_rnd) } else { doubled };
+                        let hiw = self.emit_binop(BinOp::Sar, wt, val_w, c_sh);
+                        let hi = self.coerce_int(hiw, wt, et, true);
+                        let x_is_min = self.emit_binop(BinOp::Eq, FtlcTy::I32, x, c_min);
+                        let y_is_min = self.emit_binop(BinOp::Eq, FtlcTy::I32, y, c_min);
+                        let both_min = self.emit_binop(BinOp::And, FtlcTy::I32, x_is_min, y_is_min);
+                        let sat = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, et as u8, both_min, c_max, hi) };
+                        out.push(sat);
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match sym {
+            "llvm.fptosi.sat.v2i32.v2f32"
+            | "llvm.fptosi.sat.v4i32.v4f32"
+            | "llvm.fptosi.sat.v2i64.v2f64"
+            | "llvm.fptoui.sat.v2i32.v2f32"
+            | "llvm.fptoui.sat.v4i32.v4f32"
+            | "llvm.fptoui.sat.v2i64.v2f64" => {
+                let is_f64 = sym.ends_with(".v2f64");
+                let is_signed = sym.starts_with("llvm.fptosi.");
+                let (lanes, ft, it, esz) = if is_f64 {
+                    (2i64, FtlcTy::F64, FtlcTy::I64, 8i64)
+                } else if sym.contains(".v4f32") {
+                    (4i64, FtlcTy::F32, FtlcTy::I32, 4i64)
+                } else {
+                    (2i64, FtlcTy::F32, FtlcTy::I32, 4i64)
+                };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let ap = self.val_as_ptr(av, al);
+                let zero_f = self.emit_fconst(ft, 0.0);
+                let zero_i = self.emit_const(FtlcTy::I64, 0);
+                let mut out = Vec::with_capacity(lanes as usize);
+                for i in 0..lanes {
+                    let v = self.emit_load(ft, ft, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                    let is_nan = self.emit_binop(BinOp::FNe, FtlcTy::I32, v, v);
+                    let res64 = if !is_signed {
+                        let max_f = self.emit_fconst(ft, if is_f64 { 18446744073709551616.0 } else { 4294967296.0 });
+                        let le_zero = self.emit_binop(BinOp::FLe, FtlcTy::I32, v, zero_f);
+                        let ge_max = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, max_f);
+                        let raw = if is_f64 {
+                            let half_f = self.emit_fconst(ft, 9223372036854775808.0);
+                            let ge_half = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, half_f);
+                            let lo_i = self.emit_unop(UnOp::FToSI, FtlcTy::I64, v);
+                            let sub_v = self.emit_binop(BinOp::FSub, ft, v, half_f);
+                            let hi_i = self.emit_binop(
+                                BinOp::Xor,
+                                FtlcTy::I64,
+                                self.emit_unop(UnOp::FToSI, FtlcTy::I64, sub_v),
+                                self.emit_const(FtlcTy::I64, i64::MIN),
+                            );
+                            unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_half, hi_i, lo_i) }
+                        } else {
+                            self.emit_unop(UnOp::FToSI, FtlcTy::I64, v)
+                        };
+                        let max_i = self.emit_const(FtlcTy::I64, if is_f64 { -1i64 } else { u32::MAX as i64 });
+                        let c_max = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_max, max_i, raw) };
+                        let c_zero = self.emit_binop(BinOp::Or, FtlcTy::I32, is_nan, le_zero);
+                        unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, c_zero, zero_i, c_max) }
+                    } else {
+                        let (min_f, max_f, min_i, max_i) = if is_f64 {
+                            (-9223372036854775808.0, 9223372036854775808.0, i64::MIN, i64::MAX)
+                        } else {
+                            (-2147483648.0, 2147483648.0, i32::MIN as i64, i32::MAX as i64)
+                        };
+                        let le_min = self.emit_binop(BinOp::FLe, FtlcTy::I32, v, self.emit_fconst(ft, min_f));
+                        let ge_max = self.emit_binop(BinOp::FGe, FtlcTy::I32, v, self.emit_fconst(ft, max_f));
+                        let raw = self.emit_unop(UnOp::FToSI, FtlcTy::I64, v);
+                        let c1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, le_min, self.emit_const(FtlcTy::I64, min_i), raw) };
+                        let c2 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, ge_max, self.emit_const(FtlcTy::I64, max_i), c1) };
+                        unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, is_nan, zero_i, c2) }
+                    };
+                    out.push(if it == FtlcTy::I64 { res64 } else { self.coerce_int(res64, FtlcTy::I64, it, false) });
+                }
+                for (i, v) in out.into_iter().enumerate() {
+                    self.emit_store(it, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                }
+                return true;
+            }
+            "llvm.roundeven.f32"
+            | "llvm.roundeven.f64"
+            | "llvm.roundeven.v2f32"
+            | "llvm.roundeven.v4f32"
+            | "llvm.roundeven.v2f64" => {
+                let is_f64 = sym.ends_with("f64");
+                let et = if is_f64 { FtlcTy::F64 } else { FtlcTy::F32 };
+                let cname = if is_f64 { "rint" } else { "rintf" };
+                let f = self.cx.get_or_declare_extern_c(cname, et, &[et]);
+                if sym == "llvm.roundeven.f32" || sym == "llvm.roundeven.f64" {
+                    let (av, al) = self.lower_operand(&args[0].node);
+                    let (ai, _) = self.val_as_scalar(av, al);
+                    let res = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, et as u8, [ai].as_ptr(), 1) };
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, et));
+                    return true;
+                }
+                let (lanes, esz) = if is_f64 {
+                    (2i64, 8i64)
+                } else if sym.contains(".v4f32") {
+                    (4i64, 4i64)
+                } else {
+                    (2i64, 4i64)
+                };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let ap = self.val_as_ptr(av, al);
+                let mut out = Vec::with_capacity(lanes as usize);
+                for i in 0..lanes {
+                    let x = self.emit_load(et, et, false, self.emit_ptr_add(ap, i * esz), esz as u32);
+                    let r = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, et as u8, [x].as_ptr(), 1) };
+                    out.push(r);
+                }
+                for (i, v) in out.into_iter().enumerate() {
+                    self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
+                }
+                true
+            }
             "llvm.x86.sse2.pause" => {
                 let z = self.emit_const(FtlcTy::I64, 0);
                 unsafe {

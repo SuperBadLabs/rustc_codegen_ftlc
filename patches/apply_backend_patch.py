@@ -394,7 +394,18 @@ patch(
 patch(
     "src/backend/backend.h",
     "    A64TpSub12,\n};",
-    "    A64TpSub12,\n    GotPcRel,\n    GotTpOff,\n};",
+    """    A64TpSub12,
+    GotPcRel,
+    GotTpOff,
+    A64GotPage21,
+    A64GotLo12,
+    A64TlvPage21,
+    A64TlvLo12,
+    A64TlsDescPage21,
+    A64TlsDescLo12,
+    A64TlsDescAdd,
+    A64TlsDescCall,
+};""",
 )
 patch(
     "src/backend/backend.h",
@@ -2070,6 +2081,1049 @@ patch(
     """    img.link.debug = opts_.debug, img.link.unwind_tables = opts_.unwind_tables, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     for (Function* f : m.funcs) {""",
+)
+
+# 22. v0.5.0: AArch64 object_mode support (Mach-O ARM64 + ELF64 AArch64)
+patch(
+    "src/arch/a64/a64_asm.h",
+    "inline u32 br(u32 rn) { return 0xD61F0000u | rn << 5; }\n",
+    "inline u32 br(u32 rn) { return 0xD61F0000u | rn << 5; }\ninline u32 blr(u32 rn) { return 0xD63F0000u | rn << 5; }\n",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """struct FuncCode {
+    A64Asm a;
+    Vec<DataFix> data;
+    Vec<CallFix> calls;
+    Vec<Pair<u32, u32>> code_words;
+};""",
+    """struct FuncCode {
+    A64Asm a;
+    Vec<DataFix> data;
+    Vec<CallFix> calls;
+    Vec<Pair<u32, u32>> code_words;
+    Unique<FuncDebug> dbg;
+};""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    "i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }\n",
+    """i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
+struct A64ArgLoc {
+    i32 reg = -1;      // 0..7 GPR, 8 = sret x8, V+0..V+7 FPR, -1 = stack
+    i32 stack_off = 0; // byte offset from outgoing SP / incoming arg base
+    u32 size = 8;      // natural byte size for packed Darwin stack args
+};
+struct A64ArgCursor {
+    u32 g = 0, f = 0, off = 0;
+};
+inline u8 a64_param_flags(const Function* fn, usize idx) {
+    u8 fl = fn && idx < fn->restrict_params.size() ? fn->restrict_params[idx] : 0;
+    if constexpr (target_os_macos) {
+        if (fn && fn->is_variadic && !fn->is_indirect_sentinel && idx >= fn->params.size())
+            fl |= 4; // Darwin AAPCS64: ALL variadic trailing args go on the stack in 8-byte slots
+    }
+    return fl;
+}
+inline A64ArgLoc next_a64_arg(Ty t, u8 flags, bool pack_narrow, A64ArgCursor& c) {
+    bool fp = in_v(t);
+    u32 sz = max<u32>(1, min<u32>(16, ty_size(t)));
+    if ((flags & 8) != 0) {
+        return {i32(X8), 0, 8};
+    }
+    if ((flags & 4) != 0) {
+        // Explicit stack arg (ByVal or Darwin variadic): always 8-byte aligned slot
+        c.off = (c.off + 7u) & ~7u;
+        i32 o = i32(c.off);
+        c.off += 8;
+        return {-1, o, 8};
+    }
+    if (!fp && (flags & 16) != 0 && !target_os_macos) {
+        // Linux AAPCS64 i128 even-GPR pair alignment
+        if (c.g & 1u) ++c.g;
+        if (c.g >= 7u) c.g = 8u;
+    }
+    if (fp) {
+        if (c.f < 8u) return {V + i32(c.f++), 0, sz};
+    } else {
+        if (c.g < 8u) return {i32(c.g++), 0, sz};
+    }
+    if (sz >= 16) {
+        c.off = (c.off + 15u) & ~15u;
+        i32 o = i32(c.off);
+        c.off += 16;
+        return {-1, o, 16};
+    }
+    if (pack_narrow) {
+        u32 al = sz;
+        c.off = (c.off + al - 1u) & ~(al - 1u);
+        i32 o = i32(c.off);
+        c.off += sz;
+        return {-1, o, sz};
+    }
+    if (!fp && (flags & 16) != 0 && !target_os_macos) {
+        c.off = (c.off + 15u) & ~15u;
+    } else {
+        c.off = (c.off + 7u) & ~7u;
+    }
+    i32 o = i32(c.off);
+    c.off += 8;
+    return {-1, o, 8};
+}
+inline u32 a64_size_log2(u32 bytes) {
+    return bytes <= 1 ? 0 : bytes <= 2 ? 1 : bytes <= 4 ? 2 : bytes <= 8 ? 3 : 4;
+}
+inline bool is_a64_sret_call(const Inst* c) {
+    if (!c || !c->callee) return false;
+    if (c->callee->is_indirect_sentinel) return (a64_param_flags(c->callee, 1) & 8) != 0;
+    return (a64_param_flags(c->callee, 0) & 8) != 0;
+}
+""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    FuncGen(Function& f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool long_branches, bool short_tests)
+        : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(optimized), long_(long_branches), tests_(short_tests),
+          bare_(optimized && !keep_fp) {}""",
+    """    FuncGen(Function& f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool long_branches, bool short_tests,
+            bool emit_debug = false, bool emit_unwind = false)
+        : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(optimized), long_(long_branches), tests_(short_tests),
+          has_eh_(has_eh_edges(f)), dbg_(emit_debug), cfi_(emit_debug || emit_unwind || has_eh_),
+          bare_(optimized && !keep_fp && !has_eh_edges(f) && !emit_debug && !emit_unwind) {
+        if (has_eh_) {
+            if (const Vec<EhEdge>* ee = eh_edges_of(f_)) {
+                for (usize k = 0; k < ee->size(); ++k) eh_edge_idx_.emplace((*ee)[k].call, k);
+            }
+        }
+        if (dbg_ || cfi_) {
+            out_.dbg = std::make_unique<FuncDebug>();
+            out_.dbg->func = &f_;
+            out_.dbg->has_cfi = cfi_;
+        }
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    bool frame_ = false, record_ = true;
+    bool may_tail_ = false;
+    bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false, lr_temp_ = false;
+    Inst* tail_ret_ = nullptr;""",
+    """    bool frame_ = false, record_ = true;
+    bool may_tail_ = false;
+    bool has_eh_ = false, dbg_ = false, cfi_ = false;
+    bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false, lr_temp_ = false;
+    Inst* tail_ret_ = nullptr;
+    UnorderedMap<const Inst*, usize> eh_edge_idx_;
+    struct PendingEhSite {
+        u32 call_start;
+        u32 call_end;
+        Block* lp;
+        u8 kind;
+    };
+    Vec<PendingEhSite> pending_eh_sites_;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    static bool calls(const Inst* i) {
+        return i->op == Op::Call || (i->op == Op::Syscall && !in_place_asm(i));
+    }
+    static bool in_place_asm(const Inst* i) {
+        if (i->op != Op::Syscall) return false;
+        switch (asm_kind(i)) {
+            case AsmOp::Pause:""",
+    """    bool is_obj_tls_call(const Inst* i) const {
+        return mod_.object_mode && i->op == Op::GlobalAddr && i->imm >= 0 && mod_.globals[usize(i->imm)].tls;
+    }
+    bool is_got_addr(const Inst* g) const {
+        if (!mod_.object_mode || g->op != Op::GlobalAddr || g->imm < 0) return false;
+        const Global& gl = mod_.globals[usize(g->imm)];
+        return !gl.tls && (gl.is_extern || gl.func_target != nullptr);
+    }
+    bool calls(const Inst* i) const {
+        return i->op == Op::Call || (i->op == Op::Syscall && !in_place_asm(i)) || is_obj_tls_call(i);
+    }
+    static bool in_place_asm(const Inst* i) {
+        if (i->op != Op::Syscall) return false;
+        switch (asm_kind(i)) {
+            case AsmOp::EhEdgeCheck:
+            case AsmOp::EhExcPtr:
+            case AsmOp::Pause:""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    "    static bool fixed_reg_op(Op op) { return op == Op::Call || op == Op::Syscall; }\n",
+    "    bool fixed_reg_op(Op op) const { return op == Op::Call || op == Op::Syscall || (mod_.object_mode && op == Op::GlobalAddr); }\n",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        if (i->op == Op::Ret)
+            for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
+        if (i->op == Op::Call) {
+            u32 n[3] = {};
+            for (Inst* o : i->ops)
+                if (i32 r = next_arg(in_v(o->ty), n); r >= 0) hint(o, in_v(o->ty) ? V + r : r);
+        }""",
+    """        if (i->op == Op::Ret) {
+            if (i->ops.size() > 2) {
+                for (usize k = 0; k < i->ops.size() && k < 4; ++k)
+                    hint(i->ops[k], (in_v(i->ops[k]->ty) ? V : 0) + i32(k));
+            } else {
+                for (usize k = 0; k < i->ops.size() && k < 2; ++k)
+                    hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
+            }
+        }
+        if (i->op == Op::Call) {
+            bool indirect = i->callee && i->callee->is_indirect_sentinel;
+            usize start = indirect ? 1 : 0;
+            A64ArgCursor ac;
+            for (usize k = start; k < i->ops.size(); ++k) {
+                Inst* o = i->ops[k];
+                A64ArgLoc al = next_a64_arg(o->ty, a64_param_flags(i->callee, k), target_os_macos && mod_.object_mode, ac);
+                if (al.reg >= 0) hint(o, al.reg);
+            }
+        }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void arg_hints() {
+        Vec<i32> reg(f_.params.size(), -1);
+        u32 n[3] = {};
+        for (usize k = 0; k < f_.params.size(); ++k)
+            if (i32 r = next_arg(in_v(f_.params[k]), n); r >= 0) reg[k] = in_v(f_.params[k]) ? V + r : r;
+        for (Inst* i : f_.blocks[0]->insts)
+            if (i->op == Op::Arg && usize(i->imm) < reg.size() && reg[i->imm] >= 0)
+                intervals_[i->id].fixed_hint = i8(reg[i->imm]);
+    }""",
+    """    void arg_hints() {
+        Vec<i32> reg(f_.params.size(), -1);
+        A64ArgCursor ac;
+        for (usize k = 0; k < f_.params.size(); ++k) {
+            A64ArgLoc al = next_a64_arg(f_.params[k], a64_param_flags(&f_, k), target_os_macos && mod_.object_mode, ac);
+            if (al.reg >= 0) reg[k] = al.reg;
+        }
+        for (Inst* i : f_.blocks[0]->insts)
+            if (i->op == Op::Arg && usize(i->imm) < reg.size() && reg[i->imm] >= 0)
+                intervals_[i->id].fixed_hint = i8(reg[i->imm]);
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    static bool rematerializable(const Inst* i) {
+        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+    }""",
+    """    bool rematerializable(const Inst* i) const {
+        if (i->op == Op::GlobalAddr && is_obj_tls_call(i)) return false;
+        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
+        u32 n[3] = {};
+        for (const Inst* o : c->ops) next_arg(in_v(o->ty), n);
+        return n[2] == 0;""",
+    """        if (has_eh_ && eh_edge_idx_.find(c) != eh_edge_idx_.end()) return false;
+        if (target_os_macos && c->callee && c->callee->undefined && c->ty == Ty::I32) return false;
+        bool indirect = c->callee && c->callee->is_indirect_sentinel;
+        usize start = indirect ? 1 : 0;
+        A64ArgCursor ac;
+        for (usize k = start; k < c->ops.size(); ++k)
+            next_a64_arg(c->ops[k]->ty, a64_param_flags(c->callee, k), target_os_macos && mod_.object_mode, ac);
+        return ac.off == 0;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            auto tls = [&](const Inst* g) { return tls_global(g) && (target_os_macos || tls_bound >> 24); };
+            if (is_asm(i, AsmOp::ReturnAddr) || is_asm(i, AsmOp::FrameAddr)) needs_fp_ = true;
+            if (tls(i) || any_of(i->ops, tls)) lr_temp_ = true;
+            if (i->op == Op::Alloca) align_ = max(align_, i->align()), alloca = true;
+        }
+        may_tail_ = !alloca && !f_.calls_setjmp;
+        u32 n[3] = {};
+        for (Ty t : f_.params) next_arg(in_v(t), n);
+        stack_params_ = n[2] > 0;
+        for (Inst* i : insts_of(f_))
+            if (!i->dead && i->op == Op::Call && !tail_call(i)) has_call_ = true;
+        if (needs_fp_ || align_ > 16) bare_ = false;""",
+    """            auto tls = [&](const Inst* g) { return tls_global(g) && (mod_.object_mode || target_os_macos || tls_bound >> 24); };
+            if (is_asm(i, AsmOp::ReturnAddr) || is_asm(i, AsmOp::FrameAddr)) needs_fp_ = true;
+            if (tls(i) || any_of(i->ops, tls)) {
+                lr_temp_ = true;
+                if (mod_.object_mode) has_call_ = true;
+            }
+            if (i->op == Op::Alloca) align_ = max(align_, i->align()), alloca = true;
+        }
+        may_tail_ = !alloca && !f_.calls_setjmp && !has_eh_;
+        A64ArgCursor ac;
+        for (usize k = 0; k < f_.params.size(); ++k)
+            next_a64_arg(f_.params[k], a64_param_flags(&f_, k), target_os_macos && mod_.object_mode, ac);
+        stack_params_ = ac.off > 0;
+        for (Inst* i : insts_of(f_))
+            if (!i->dead && i->op == Op::Call && !tail_call(i)) has_call_ = true;
+        if (needs_fp_ || align_ > 16 || has_eh_ || dbg_ || cfi_) bare_ = false;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        for (Block* b : body)
+            if (any_of(b->insts, [](const Inst* i) { return calls(i) || i->op == Op::Syscall; })) return false;""",
+    """        for (Block* b : body)
+            if (any_of(b->insts, [&](const Inst* i) { return calls(i) || i->op == Op::Syscall; })) return false;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    "        record_ = !bare_ && (has_call_ || needs_record());\n",
+    """        bool has_callee_saved = (used_mask_ & ((((RegMask{1} << 10) - 1) << 19) | (((RegMask{1} << 8) - 1) << (V + 8)))) != 0;
+        bool has_any_alloca = false;
+        for (const Inst* x : insts_of(f_)) if (!x->dead && x->op == Op::Alloca) { has_any_alloca = true; break; }
+        record_ = !bare_ && (has_call_ || needs_record() || (cfi_ && (out_area > 0 || n_spills_ > 0 || has_any_alloca || has_callee_saved)));
+""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        auto made_in_place = [&](const Inst* i) {
+            return (i->op == Op::Alloca && !indexed(i)) || !i->block
+                || (!optimized_ && (i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr));
+        };""",
+    """        auto made_in_place = [&](const Inst* i) {
+            if (is_obj_tls_call(i)) return false;
+            return (i->op == Op::Alloca && !indexed(i)) || !i->block
+                || (!optimized_ && (i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr));
+        };""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                if (g->dead || g->op != Op::GlobalAddr || g->imm < 0 || tls_global(g)
+                    || skip_[g->id] != Fold::None || uses_[g->id].size() != 1)
+                    continue;""",
+    """                if (g->dead || g->op != Op::GlobalAddr || g->imm < 0 || tls_global(g) || is_got_addr(g)
+                    || skip_[g->id] != Fold::None || uses_[g->id].size() != 1)
+                    continue;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                if (g->op == Op::GlobalAddr && !g->dead && g->imm >= 0 && !tls_global(g) && skip_[g->id] == Fold::None && !uses_[g->id].empty())""",
+    """                if (g->op == Op::GlobalAddr && !g->dead && g->imm >= 0 && !tls_global(g) && !is_got_addr(g) && skip_[g->id] == Fold::None && !uses_[g->id].empty())""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            if (i->op == Op::Call) {
+                u32 n[3] = {};
+                for (Inst* o : i->ops) next_arg(in_v(o->ty), n);
+                out_area = max<u64>(out_area, 8 * n[2]);
+            }""",
+    """            if (i->op == Op::Call) {
+                bool indirect = i->callee && i->callee->is_indirect_sentinel;
+                usize start = indirect ? 1 : 0;
+                A64ArgCursor ac;
+                for (usize k = start; k < i->ops.size(); ++k)
+                    next_a64_arg(i->ops[k]->ty, a64_param_flags(i->callee, k), target_os_macos && mod_.object_mode, ac);
+                out_area = max<u64>(out_area, ac.off);
+            }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        if (upper_ <= 504) {
+            a_.ins(ldstp(false, false, 3, FP, LR, SP, -i32(upper_)));
+        } else {
+            sp_down(upper_ - 16);
+            a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        }
+        a_.ins(mov_sp(FP, SP));
+        save_regs(false, FP, 16);
+        sp_down(lower_);""",
+    """        if (cfi_ && out_.dbg) {
+            // Initial CFA = SP + 0
+            out_.dbg->cfi.push_back({u32(a_.pos()), 0, 31, 0});
+        }
+        if (upper_ <= 504) {
+            a_.ins(ldstp(false, false, 3, FP, LR, SP, -i32(upper_)));
+            if (cfi_ && out_.dbg) {
+                out_.dbg->cfi.push_back({u32(a_.pos()), i32(upper_), 31, 0});
+            }
+        } else {
+            sp_down(upper_ - 16);
+            if (cfi_ && out_.dbg) {
+                out_.dbg->cfi.push_back({u32(a_.pos()), i32(upper_ - 16), 31, 0});
+            }
+            a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+            if (cfi_ && out_.dbg) {
+                out_.dbg->cfi.push_back({u32(a_.pos()), i32(upper_), 31, 0});
+            }
+        }
+        a_.ins(mov_sp(FP, SP));
+        save_regs(false, FP, 16);
+        if (cfi_ && out_.dbg) {
+            out_.dbg->saves.push_back({29, i16(-i32(upper_))});
+            out_.dbg->saves.push_back({30, i16(-i32(upper_) + 8)});
+            for (const SavedPair& p : saved_) {
+                u8 base_reg = p.fp ? 64 : 0;
+                out_.dbg->saves.push_back({u8(base_reg + p.a), i16(-i32(upper_) + 16 + p.at)});
+                if (p.b != no_pair)
+                    out_.dbg->saves.push_back({u8(base_reg + p.b), i16(-i32(upper_) + 16 + p.at + 8)});
+            }
+            out_.dbg->cfi.push_back({u32(a_.pos()), i32(upper_), 29, 1});
+        }
+        sp_down(lower_);""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    static i32 result_reg(const Inst* first, const Inst* second) {
+        if (!second) return in_v(first->ty) ? V : 0;
+        bool same = in_v(first->ty) == in_v(second->ty);
+        return (in_v(second->ty) ? V : 0) + (same ? 1 : 0);
+    }""",
+    """    static i32 result_reg(const Inst* first, const Inst* second) {
+        if (!second) return in_v(first->ty) ? V : 0;
+        if (second->op == Op::CallHi && second->imm > 0)
+            return (in_v(second->ty) ? V : 0) + i32(second->imm);
+        bool same = in_v(first->ty) == in_v(second->ty);
+        return (in_v(second->ty) ? V : 0) + (same ? 1 : 0);
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            case Op::GlobalAddr:
+                if (tls_global(v)) {""",
+    """            case Op::GlobalAddr:
+                if (is_got_addr(v)) {
+                    out_.data.push_back({u32(a_.pos()), i32(v->imm), 0, false, RelocKind::A64GotPage21});
+                    a_.ins(0x90000000u | r);
+                    out_.data.push_back({u32(a_.pos()), i32(v->imm), 0, false, RelocKind::A64GotLo12});
+                    return a_.ins(ldst_uimm(3, 1, false, r, r, 0));
+                }
+                if (tls_global(v)) {""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        Inst* c = i->ops[0];
+        u32 word, inverse;""",
+    """        Inst* c = i->ops[0];
+        if (c->op == Op::Syscall && asm_kind(c) == AsmOp::EhEdgeCheck) {
+            leave_flags(blk);
+            return jump(blk, f);
+        }
+        u32 word, inverse;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    bool paged(const Inst* g) const {
+        return g->op == Op::GlobalAddr && g->imm >= 0 && !tls_global(g)
+            && (skip_[g->id] == Fold::Remat || skip_[g->id] == Fold::Page);
+    }""",
+    """    bool paged(const Inst* g) const {
+        return g->op == Op::GlobalAddr && g->imm >= 0 && !tls_global(g) && !is_got_addr(g)
+            && (skip_[g->id] == Fold::Remat || skip_[g->id] == Fold::Page);
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void call(Inst* i) {
+        if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
+        save_before_call(i);
+        Vec<PMove> moves;
+        u32 n[3] = {};
+        for (Inst* o : i->ops) {
+            bool fp = in_v(o->ty);
+            i32 r = next_arg(fp, n);
+            if (r >= 0) {
+                moves.push_back({fp ? V + r : r, loc_of(o), o});
+                continue;
+            }
+            i32 l = loc_of(o);
+            if (l >= V) mem_access(3, 0, true, u32(l - V), SP, 8 * (-1 - r));
+            else mem_access(3, 0, false, R(o, S0), SP, 8 * (-1 - r));
+        }
+        parallel(moves);
+        Inst* r = next_inst(i);
+        bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
+        if (tail_call(i)) {
+            epilogue(false);
+            out_.calls.push_back({u32(a_.pos()), i->callee});
+            a_.ins(b(0));
+            tail_ret_ = r;
+            return;
+        }
+        out_.calls.push_back({u32(a_.pos()), i->callee});
+        a_.ins(bl(0));
+        if (host_int) a_.ins(mov_reg(0, X0, X0));
+        Inst* hi = next_inst(i);
+        if (!hi || hi->op != Op::CallHi || hi->ops[0] != i || !live(hi)) hi = nullptr;
+        Vec<PMove> results;
+        if (i->ty != Ty::None && live(i)) results.push_back({loc_[i->id], result_reg(i, nullptr), i});
+        if (hi) results.push_back({loc_[hi->id], result_reg(i, hi), hi});
+        parallel(results);
+        restore_after_call(i);
+    }""",
+    """    void call(Inst* i) {
+        if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
+        save_before_call(i);
+        bool indirect = i->callee->is_indirect_sentinel;
+        usize start = indirect ? 1 : 0;
+        bool pack_narrow = target_os_macos && mod_.object_mode;
+        Vec<PMove> moves;
+        A64ArgCursor ac;
+        for (usize k = start; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
+            A64ArgLoc al = next_a64_arg(o->ty, a64_param_flags(i->callee, k), pack_narrow, ac);
+            if (al.reg >= 0) {
+                moves.push_back({al.reg, loc_of(o), o});
+                continue;
+            }
+            i32 l = loc_of(o);
+            u32 ssz = a64_size_log2(al.size);
+            if (l >= V) mem_access(pack_narrow ? max<u32>(2, ssz) : 3, 0, true, u32(l - V), SP, al.stack_off);
+            else mem_access(ssz, 0, false, R(o, S0), SP, al.stack_off);
+        }
+        if (indirect) {
+            // Place fn ptr in T0 (x9): caller-saved, never an arg reg (x0..x8), never clobbered by move()/parallel()/epilogue().
+            moves.push_back({i32(T0), loc_of(i->ops[0]), i->ops[0]});
+        }
+        parallel(moves);
+        Inst* r = next_inst(i);
+        bool host_int = !indirect && target_os_macos && i->callee->undefined && i->ty == Ty::I32;
+        if (tail_call(i)) {
+            if (indirect) {
+                epilogue(false);
+                a_.ins(br(T0));
+            } else {
+                epilogue(false);
+                out_.calls.push_back({u32(a_.pos()), i->callee});
+                a_.ins(b(0));
+            }
+            tail_ret_ = r;
+            return;
+        }
+        u32 eh_cs = u32(a_.pos());
+        if (indirect) {
+            a_.ins(blr(T0));
+        } else {
+            out_.calls.push_back({u32(a_.pos()), i->callee});
+            a_.ins(bl(0));
+        }
+        u32 eh_ce = u32(a_.pos());
+        if (has_eh_) {
+            if (auto eit = eh_edge_idx_.find(i); eit != eh_edge_idx_.end()) {
+                if (const Vec<EhEdge>* ee = eh_edges_of(f_)) {
+                    const auto& ed = (*ee)[eit->second];
+                    Block* live_lp = nullptr;
+                    if (i->block && i->block->succs.size() == 2) {
+                        Inst* term = i->block->terminator();
+                        if (term && term->op == Op::CondBr && term->ops[0]->op == Op::Syscall
+                            && asm_kind(term->ops[0]) == AsmOp::EhEdgeCheck) {
+                            live_lp = i->block->succs[0];
+                        }
+                    }
+                    if (!live_lp && ed.landing && usize(ed.landing->id) < f_.blocks.size()
+                        && f_.blocks[usize(ed.landing->id)] == ed.landing) {
+                        live_lp = ed.landing;
+                    }
+                    if (live_lp) pending_eh_sites_.push_back({eh_cs, eh_ce, live_lp, ed.kind});
+                }
+            }
+        }
+        if (host_int) a_.ins(mov_reg(0, X0, X0));
+        Vec<PMove> results;
+        if (i->ty != Ty::None && live(i)) results.push_back({loc_[i->id], result_reg(i, nullptr), i});
+        // Collect all consecutive CallHi instructions consuming this call (supports 2/3/4-reg HFA returns!)
+        const Vec<Inst*>& bi = i->block->insts;
+        for (usize j = at_ + 1; j < bi.size(); ++j) {
+            Inst* hi = bi[j];
+            if (hi->dead) continue;
+            if (hi->op != Op::CallHi || hi->ops.empty() || hi->ops[0] != i) break;
+            if (live(hi)) results.push_back({loc_[hi->id], result_reg(i, hi), hi});
+        }
+        parallel(results);
+        restore_after_call(i);
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void in_place(Inst* i) {
+        AsmOp k = asm_kind(i);
+        switch (k) {
+            case AsmOp::Pause:""",
+    """    void in_place(Inst* i) {
+        AsmOp k = asm_kind(i);
+        switch (k) {
+            case AsmOp::EhEdgeCheck: return;
+            case AsmOp::EhExcPtr:
+                if (live(i)) move(loc_[i->id], X0, i);
+                return;
+            case AsmOp::Pause:""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        if (!a64_lse) {
+            u32 t = e == X18 ? S0 : X18;
+            if (t != X18 || !lse_held_) lse_test(t);
+            lse_held_ = t == X18;
+            if (long_) a_.ins(cbnz(0, t, 8));
+            slow.at = a_.pos();
+            a_.ins(long_ ? b(0) : cbz(0, t, 0));
+        }""",
+    """        if (!a64_lse) {
+            if (mod_.object_mode) {
+                slow.at = a_.pos();
+                a_.ins(b(0));
+            } else {
+                u32 t = e == X18 ? S0 : X18;
+                if (t != X18 || !lse_held_) lse_test(t);
+                lse_held_ = t == X18;
+                if (long_) a_.ins(cbnz(0, t, 8));
+                slow.at = a_.pos();
+                a_.ins(long_ ? b(0) : cbz(0, t, 0));
+            }
+        }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void slow_atomic(const SlowAtomic& s) {
+        i64 away = i64(a_.pos()) - i64(s.at);
+        a_.set(s.at, long_ ? b(away) : cbz(0, s.e == X18 ? S0 : X18, away));""",
+    """    void slow_atomic(const SlowAtomic& s) {
+        i64 away = i64(a_.pos()) - i64(s.at);
+        a_.set(s.at, (long_ || mod_.object_mode) ? b(away) : cbz(0, s.e == X18 ? S0 : X18, away));""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                if (!a64_lse) {
+                    lse_test(S0);
+                    a_.ins(cbz(0, S0, 12));
+                    a_.ins(caspal(4, 6, 1));
+                    a_.ins(b(11 * 4));""",
+    """                if (!a64_lse) {
+                    if (!mod_.object_mode) {
+                        lse_test(S0);
+                        a_.ins(cbz(0, S0, 12));
+                        a_.ins(caspal(4, 6, 1));
+                        a_.ins(b(11 * 4));
+                    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            case Op::Ret:
+                if (i == tail_ret_) return;
+                if (i->ops.size() == 2) {
+                    Vec<PMove> moves = {{result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]},
+                                        {result_reg(i->ops[0], i->ops[1]), loc_of(i->ops[1]), i->ops[1]}};
+                    parallel(moves);
+                } else if (!i->ops.empty()) {
+                    move(result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]);
+                }
+                return epilogue();""",
+    """            case Op::Ret:
+                if (i == tail_ret_) return;
+                if (i->ops.size() > 2) {
+                    Vec<PMove> moves;
+                    for (usize k = 0; k < i->ops.size() && k < 4; ++k)
+                        moves.push_back({(in_v(i->ops[k]->ty) ? V : 0) + i32(k), loc_of(i->ops[k]), i->ops[k]});
+                    parallel(moves);
+                } else if (i->ops.size() == 2) {
+                    Vec<PMove> moves = {{result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]},
+                                        {result_reg(i->ops[0], i->ops[1]), loc_of(i->ops[1]), i->ops[1]}};
+                    parallel(moves);
+                } else if (!i->ops.empty()) {
+                    move(result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]);
+                }
+                return epilogue();""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void value(Inst* i) {
+        if (skip_[i->id] != Fold::None || !live(i)) return;
+        if (i->op == Op::FConst) {
+            u32 d = D(i, FS0);
+            fp_const(i, d);
+            return done(i, d);
+        }
+        u32 d = D(i, S0);
+        remat(i, d);
+        done(i, d);
+    }""",
+    """    void value(Inst* i) {
+        if (skip_[i->id] != Fold::None || !live(i)) return;
+        if (is_obj_tls_call(i)) {
+            save_before_call(i);
+            u32 d = D(i, S0);
+            if constexpr (target_os_macos) {
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlvPage21});
+                a_.ins(0x90000000u | X0);
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlvLo12});
+                a_.ins(ldst_uimm(3, 1, false, X0, X0, 0));
+                a_.ins(ldst_uimm(3, 1, false, S1, X0, 0));
+                a_.ins(blr(S1));
+                if (d != X0) a_.ins(mov_reg(1, d, X0));
+            } else {
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlsDescPage21});
+                a_.ins(0x90000000u | X0);
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlsDescLo12});
+                a_.ins(ldst_uimm(3, 1, false, 1, X0, 0));
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlsDescAdd});
+                a_.ins(add_imm(1, X0, X0, 0));
+                out_.data.push_back({u32(a_.pos()), i32(i->imm), 0, false, RelocKind::A64TlsDescCall});
+                a_.ins(blr(1));
+                a_.ins(mrs_tpidr(1));
+                a_.ins(add_reg(1, d, 1, X0));
+            }
+            done(i, d);
+            restore_after_call(i);
+            return;
+        }
+        if (i->op == Op::FConst) {
+            u32 d = D(i, FS0);
+            fp_const(i, d);
+            return done(i, d);
+        }
+        u32 d = D(i, S0);
+        remat(i, d);
+        done(i, d);
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    void entry_moves() {
+        Vec<Inst*> args(f_.params.size(), nullptr);
+        for (Inst* i : f_.blocks[0]->insts)
+            if (i->op == Op::Arg && !i->dead && usize(i->imm) < args.size() && live(i)) args[i->imm] = i;
+        Vec<PMove> moves;
+        Vec<Pair<Inst*, i32>> stack;
+        u32 n[3] = {};
+        for (usize k = 0; k < f_.params.size(); ++k) {
+            bool fp = in_v(f_.params[k]);
+            i32 r = next_arg(fp, n);
+            if (!args[k]) continue;
+            if (r >= 0) moves.push_back({loc_[args[k]->id], fp ? V + r : r, args[k]});
+            else stack.push_back({args[k], -1 - r});
+        }
+        parallel(moves);
+        for (auto [arg, k] : stack) {
+            i32 l = loc_[arg->id];
+            u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : S0;
+            mem_access(3, 1, l >= V, r, record_ ? FP : SP, i64(upper_ + (record_ ? 0 : lower_)) + 8 * k);
+            if (l < 0) mem_access(3, 0, false, S0, SP, slot_off(l));
+        }
+    }""",
+    """    void entry_moves() {
+        Vec<Inst*> args(f_.params.size(), nullptr);
+        for (Inst* i : f_.blocks[0]->insts)
+            if (i->op == Op::Arg && !i->dead && usize(i->imm) < args.size() && live(i)) args[i->imm] = i;
+        bool pack_narrow = target_os_macos && mod_.object_mode;
+        Vec<PMove> moves;
+        struct StackArg { Inst* inst; i32 off; u32 size; };
+        Vec<StackArg> stack;
+        A64ArgCursor ac;
+        for (usize k = 0; k < f_.params.size(); ++k) {
+            A64ArgLoc al = next_a64_arg(f_.params[k], a64_param_flags(&f_, k), pack_narrow, ac);
+            if (!args[k]) continue;
+            if (al.reg >= 0) moves.push_back({loc_[args[k]->id], al.reg, args[k]});
+            else stack.push_back({args[k], al.stack_off, al.size});
+        }
+        parallel(moves);
+        for (auto sa : stack) {
+            i32 l = loc_[sa.inst->id];
+            bool fp = l >= V || is_fp(sa.inst->ty);
+            u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : (fp ? FS0 : S0);
+            u32 ssz = fp ? (pack_narrow ? max<u32>(2, a64_size_log2(sa.size)) : 3) : a64_size_log2(sa.size);
+            mem_access(ssz, 1, fp, r, record_ ? FP : SP, i64(upper_ + (record_ ? 0 : lower_)) + sa.off);
+            if (l < 0) mem_access(3, 0, fp, r, SP, slot_off(l));
+        }
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                bool segs = !seg_at_.empty() && !seg_at_[i->id].empty();
+                if (segs) segments_before(i);
+                inst(i);""",
+    """                if (dbg_ && out_.dbg && usize(i->id) < f_.lines.size() && f_.lines[i->id]) {
+                    u32 off = u32(a_.pos()), lid = f_.lines[i->id];
+                    if (out_.dbg->lines.empty() || out_.dbg->lines.back().second != lid)
+                        out_.dbg->lines.push_back({off, lid});
+                }
+                bool segs = !seg_at_.empty() && !seg_at_[i->id].empty();
+                if (segs) segments_before(i);
+                inst(i);""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        for (const Fix& x : fixes_) {
+            i64 off = i64(block_pos_[x.block]) - i64(x.at);
+            if (x.bits == 32 && !pie_output) out_.code_words.push_back({u32(x.at), u32(block_pos_[x.block])});
+            else if (x.bits == 32) a_.set(x.at, u32(block_pos_[x.block] - x.word));
+            else if (x.bits == 26) a_.set(x.at, x.word | b(off));
+            else if (off >= -(i64{2} << x.bits) && off < (i64{2} << x.bits)) a_.set(x.at, x.word | (u32(off >> 2) & ((1u << x.bits) - 1)) << 5);
+            else out_of_range = true;
+        }
+    }""",
+    """        for (const Fix& x : fixes_) {
+            i64 off = i64(block_pos_[x.block]) - i64(x.at);
+            if (x.bits == 32 && !pie_output) out_.code_words.push_back({u32(x.at), u32(block_pos_[x.block])});
+            else if (x.bits == 32) a_.set(x.at, u32(block_pos_[x.block] - x.word));
+            else if (x.bits == 26) a_.set(x.at, x.word | b(off));
+            else if (off >= -(i64{2} << x.bits) && off < (i64{2} << x.bits)) a_.set(x.at, x.word | (u32(off >> 2) & ((1u << x.bits) - 1)) << 5);
+            else out_of_range = true;
+        }
+        if (has_eh_ && out_.dbg && !pending_eh_sites_.empty()) {
+            out_.dbg->eh_sites.reserve(pending_eh_sites_.size());
+            for (const PendingEhSite& pe : pending_eh_sites_) {
+                u32 lp_off = u32(block_pos_[fwd_[pe.lp->id]->id]);
+                out_.dbg->eh_sites.push_back({pe.call_start, pe.call_end, lp_off, pe.kind});
+            }
+            std::sort(out_.dbg->eh_sites.begin(), out_.dbg->eh_sites.end(),
+                      [](const FuncDebug::EhSite& a, const FuncDebug::EhSite& b) { return a.call_start < b.call_start; });
+        }
+    }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp) {
+    codegen_fn = f->name.c_str();
+    if (emit_handwritten(f, m, out)) return;
+    if (f->naked_asm)
+        for (const Inst* i : insts_of(*f))
+            if (is_asm(i, AsmOp::NakedBlob)) {
+                const auto& bytes = m.strings[asm_arg(i)];
+                if (bytes.size() % 4) fatal("a64: the assembly in {} is not whole instructions", codegen_fn);
+                out.a.code.resize(bytes.size() / 4);
+                if (!bytes.empty()) std::memcpy(out.a.code.data(), bytes.data(), bytes.size());
+                return;
+            }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0);
+        g.run();
+        if (!g.out_of_range) return;
+        out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();
+    }
+    fatal("internal: a64: branches of {} do not reach", codegen_fn);
+}""",
+    """void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool keep_fp, bool emit_debug = false, bool emit_unwind = false) {
+    codegen_fn = f->name.c_str();
+    if (!m.object_mode && emit_handwritten(f, m, out)) return;
+    if (f->naked_asm)
+        for (const Inst* i : insts_of(*f))
+            if (is_asm(i, AsmOp::NakedBlob)) {
+                const auto& bytes = m.strings[asm_arg(i)];
+                if (bytes.size() % 4) fatal("a64: the assembly in {} is not whole instructions", codegen_fn);
+                out.a.code.resize(bytes.size() / 4);
+                if (!bytes.empty()) std::memcpy(out.a.code.data(), bytes.data(), bytes.size());
+                return;
+            }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        FuncGen g(*f, m, out, optimized, keep_fp, attempt == 2, attempt == 0, emit_debug, emit_unwind);
+        g.run();
+        if (!g.out_of_range) return;
+        out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();
+        out.dbg.reset();
+    }
+    fatal("internal: a64: branches of {} do not reach", codegen_fn);
+}""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """struct ExecutableState {
+    FuncCode entry;
+    i32 tcb = -1;
+};""",
+    """struct ExecutableState {
+    FuncCode entry;
+    i32 tcb = -1;
+    Vec<u32> text;
+    LinkImage link;
+};""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """void Executable::begin(IR::Module& m) {
+    m_ = &m;
+    A64Asm& a = s_->entry.a;
+    pie_output = target_os_macos || opts_.pie;""",
+    """void Executable::begin(IR::Module& m) {
+    m_ = &m;
+    A64Asm& a = s_->entry.a;
+    pie_output = target_os_macos || opts_.pie || m.object_mode;
+    if (m.object_mode) return;""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """void Executable::take(IR::Function& f) {
+    auto* code = new FuncCode;
+    f.code = code;
+    generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
+}""",
+    """void Executable::take(IR::Function& f) {
+    auto* code = new FuncCode;
+    f.code = code;
+    bool keep_fp = target_os_macos || opts_.debug || opts_.unwind_tables || opts_.frame_pointer || has_eh_edges(f);
+    generate(&f, *m_, *code, opts_.optimize, keep_fp, opts_.debug, opts_.unwind_tables || has_eh_edges(f));
+}""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
+    write_executable(path, link, m);
+}""",
+    """    link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
+    write_executable(path, link, m);
+}
+
+const LinkImage& Executable::finish_image() {
+    IR::Module& m = *m_;
+    LinkImage& link = s_->link;
+    link = LinkImage{};
+    link.tcb = s_->tcb;
+    link.debug = opts_.debug;
+    link.unwind_tables = opts_.unwind_tables;
+    link.input = opts_.input;
+    link.cxx = opts_.cxx;
+    link.symbols = opts_.symbols;
+    link.pie = true;
+    Vec<u32>& text = s_->text;
+    text.clear();
+    auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
+        for (const DataFix& d : data) {
+            i32 index = d.index < 0 && !d.is_string ? f->local_const_globals[-1 - d.index] : d.index;
+            link.relocs.push_back({u32(base + d.at), d.kind, d.is_string, index, d.addend});
+        }
+        for (const CallFix& c : calls)
+            link.relocs.push_back({u32(base + c.at), RelocKind::A64Call26, false, -1, 0, c.target});
+    };
+    for (const Function* f : m.funcs)
+        if (const auto* fc = static_cast<const FuncCode*>(f->code); fc && !fc->a.code.empty())
+            link.code_align = max(link.code_align, f->align);
+    for (usize k = 0; k < m.funcs.size(); ++k) {
+        Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
+        m.funcs[k]->code = nullptr;
+        if (!owned) continue;
+        FuncCode& fc = *owned;
+        if (fc.a.code.empty()) continue;
+        u32 al = max<u32>(16, m.funcs[k]->align);
+        usize base = (text.size() * 4 + al - 1) & ~usize(al - 1);
+        while (text.size() * 4 < base) text.push_back(nop());
+        m.funcs[k]->text_pos = i64(base);
+        u32 span_size = u32(fc.a.code.size() * 4);
+        text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
+        add(base, fc.data, fc.calls, m.funcs[k]);
+        link.func_spans.push_back({m.funcs[k], nullptr, u32(base), span_size, 0, al});
+        if (link.debug || link.unwind_tables || fc.dbg) {
+            FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
+            d.func = m.funcs[k];
+            d.start = u32(base);
+            d.entry = u32(base);
+            d.end = u32(base + span_size);
+            for (auto& l : d.lines) l.first += u32(base);
+            for (CfiRow& r : d.cfi) r.at += u32(base);
+            for (auto& e : d.eh_sites) {
+                e.call_start += u32(base);
+                e.call_end += u32(base);
+                e.lp_offset += u32(base);
+            }
+            link.funcs.push_back(std::move(d));
+        }
+    }
+    link.code = reinterpret_cast<u8*>(text.data());
+    link.code_size = text.size() * 4;
+    return link;
+}""",
+)
+
+# 22b. src/support/support.cpp: guard Linux-only MADV_HUGEPAGE and sched_getaffinity for macOS Clang build
+patch(
+    "src/support/support.cpp",
+    "    madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);\n",
+    "#ifdef MADV_HUGEPAGE\n    madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);\n#endif\n",
+)
+patch(
+    "src/support/support.cpp",
+    """        CpuMask m{};
+        int cpus = 0, cores = 0;
+        if (sched_getaffinity(0, sizeof m, reinterpret_cast<cpu_set_t*>(m.data())) == 0) {""",
+    """        CpuMask m{};
+        int cpus = 0, cores = 0;
+#if defined(__linux__)
+        if (sched_getaffinity(0, sizeof m, reinterpret_cast<cpu_set_t*>(m.data())) == 0) {""",
+)
+patch(
+    "src/support/support.cpp",
+    """            cores = per_core > 1 ? (cpus + per_core - 1) / per_core : cpus;
+        }
+        if (cpus <= 0) cores = cpus = int(std::thread::hardware_concurrency());""",
+    """            cores = per_core > 1 ? (cpus + per_core - 1) / per_core : cpus;
+        }
+#endif
+        if (cpus <= 0) cores = cpus = int(std::thread::hardware_concurrency());""",
+)
+
+# 23. src/ir/memory.cpp: clamp MemCopy/merge_scalar_allocas vector width to target_vector_bits
+# so AArch64 (128-bit NEON) never synthesizes Ty::V256 / Ty::V512 loads, stores, or VConsts.
+patch(
+    "src/ir/memory.cpp",
+    "            for (u8 vk = 1; vk <= 3; ++vk) {\n",
+    "            u8 max_vk = target_vector_bits >= 512 ? 3 : target_vector_bits >= 256 ? 2 : 1;\n            for (u8 vk = 1; vk <= max_vk; ++vk) {\n",
+)
+patch(
+    "src/ir/memory.cpp",
+    """            bool vec = target_has_vec128_int && m->align() >= 16 && m->imm % m->align() == 0;
+            Ty vt = m->align() == 64 ? Ty::V512 : m->align() == 32 ? Ty::V256 : Ty::V128;""",
+    """            u64 vstep = min<u64>(m->align(), target_vector_bits / 8);
+            bool vec = target_has_vec128_int && vstep >= 16 && m->imm % vstep == 0;
+            Ty vt = vstep == 64 ? Ty::V512 : vstep == 32 ? Ty::V256 : Ty::V128;""",
+)
+patch(
+    "src/ir/memory.cpp",
+    "                i64 w = vec             ? m->align()\n",
+    "                i64 w = vec             ? i64(vstep)\n",
+)
+patch(
+    "src/ir/memory.cpp",
+    """    for (const Acc& x : acc) {
+        i64 w = width[x.a->id], s = ty_size(x.i->mem);
+        if (w > 0 && x.i->op == Op::Store && !is_ivec_ty(x.i->mem)
+            && (s < 2 || w == 64 || (w == 32 && (s < 4 || !(isa & Avx2)))))
+            width[x.a->id] = -1;
+    }""",
+    """    for (const Acc& x : acc) {
+        i64 w = width[x.a->id], s = ty_size(x.i->mem);
+        if (w > i64(target_vector_bits / 8)) width[x.a->id] = -1;
+        else if (w > 0 && x.i->op == Op::Store && !is_ivec_ty(x.i->mem)
+            && (s < 2 || w == 64 || (w == 32 && (s < 4 || !(isa & Avx2)))))
+            width[x.a->id] = -1;
+    }""",
 )
 
 print("All FTLC object-mode backend patches applied cleanly!")

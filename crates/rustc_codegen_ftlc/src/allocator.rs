@@ -68,13 +68,14 @@ pub fn codegen_allocator_if_needed(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
         (api.emit_ret_void)(marker_fn, bb);
     }
 
-    let elf_bytes = ftlc
-        .compile_to_elf_object(0, None)
+    let obj_format = crate::obj_format_for_session(tcx.sess);
+    let obj_bytes = ftlc
+        .compile_to_object(0, obj_format, None)
         .expect("FTLC allocator shim compile failed");
     let obj_path = tcx
         .output_filenames(())
         .temp_path_for_cgu(OutputType::Object, &cgu_name);
-    std::fs::write(&obj_path, &elf_bytes).expect("failed writing allocator shim .o");
+    std::fs::write(&obj_path, &obj_bytes).expect("failed writing allocator shim .o");
 
     Some(CompiledModule {
         name: cgu_name,

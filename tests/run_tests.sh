@@ -2,8 +2,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FTLC_SO="$ROOT/target/release/librustc_codegen_ftlc.so"
-export FTLC_BACKEND_LIB="$ROOT/build/libftlc_backend.so"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    EXT="dylib"
+    export PATH="$HOME/.cargo/bin:$PATH"
+else
+    EXT="so"
+fi
+FTLC_SO="$ROOT/target/release/librustc_codegen_ftlc.$EXT"
+export FTLC_BACKEND_LIB="$ROOT/build/libftlc_backend.$EXT"
 
 COMMON_FLAGS=(
     --edition=2021
@@ -12,10 +18,10 @@ COMMON_FLAGS=(
 )
 
 echo "==> Compiling tests/test_suite.rs across LLVM, Cranelift, and FTLC (O0 & O3)"
-rustc "${COMMON_FLAGS[@]}" -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_llvm_o3
-rustc "${COMMON_FLAGS[@]}" -Z codegen-backend=cranelift -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_clif_o3
-rustc "${COMMON_FLAGS[@]}" -Z codegen-backend="$FTLC_SO" -C opt-level=0 "$ROOT/tests/test_suite.rs" -o /tmp/ts_ftlc_o0
-rustc "${COMMON_FLAGS[@]}" -Z codegen-backend="$FTLC_SO" -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_ftlc_o3
+rustc +nightly "${COMMON_FLAGS[@]}" -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_llvm_o3
+rustc +nightly "${COMMON_FLAGS[@]}" -Z codegen-backend=cranelift -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_clif_o3
+rustc +nightly "${COMMON_FLAGS[@]}" -Z codegen-backend="$FTLC_SO" -C opt-level=0 "$ROOT/tests/test_suite.rs" -o /tmp/ts_ftlc_o0
+rustc +nightly "${COMMON_FLAGS[@]}" -Z codegen-backend="$FTLC_SO" -C opt-level=3 "$ROOT/tests/test_suite.rs" -o /tmp/ts_ftlc_o3
 
 OUT_LLVM=$(/tmp/ts_llvm_o3)
 OUT_CLIF=$(/tmp/ts_clif_o3)

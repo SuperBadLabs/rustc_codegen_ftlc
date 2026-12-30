@@ -144,6 +144,44 @@ pub const RELOC_PC32: u8 = 1;
 pub const RELOC_GOTPCREL: u8 = 2;
 pub const RELOC_ABS64: u8 = 3;
 pub const RELOC_GOTTPOFF: u8 = 4;
+pub const RELOC_A64_CALL26: u8 = 5;
+pub const RELOC_A64_ADR_PAGE21: u8 = 6;
+pub const RELOC_A64_ADD_LO12: u8 = 7;
+pub const RELOC_A64_GOT_PAGE21: u8 = 8;
+pub const RELOC_A64_GOT_LO12: u8 = 9;
+pub const RELOC_A64_TLVP_PAGE21: u8 = 10;
+pub const RELOC_A64_TLVP_LO12: u8 = 11;
+pub const RELOC_A64_TLSDESC_PAGE21: u8 = 12;
+pub const RELOC_A64_TLSDESC_LO12: u8 = 13;
+pub const RELOC_A64_TLSDESC_ADD: u8 = 14;
+pub const RELOC_A64_TLSDESC_CALL: u8 = 15;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ObjFormat {
+    ElfX86_64,
+    ElfAArch64,
+    MachOAArch64,
+}
+
+impl ObjFormat {
+    pub fn host() -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Self::MachOAArch64
+        } else if cfg!(target_arch = "aarch64") {
+            Self::ElfAArch64
+        } else {
+            Self::ElfX86_64
+        }
+    }
+
+    pub fn is_macho(self) -> bool {
+        matches!(self, Self::MachOAArch64)
+    }
+
+    pub fn is_aarch64(self) -> bool {
+        matches!(self, Self::ElfAArch64 | Self::MachOAArch64)
+    }
+}
 
 pub const TARGET_FUNC: u8 = 0;
 pub const TARGET_EXTERN_FUNC: u8 = 1;
@@ -287,6 +325,7 @@ pub struct FtlcApi {
     pub mod_new: unsafe extern "C" fn() -> *mut FtlcMod,
     pub mod_free: unsafe extern "C" fn(*mut FtlcMod),
     pub mod_set_isa: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int, c_int),
+    pub mod_set_a64_isa: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int, c_int, c_int),
     pub mod_set_debug_options: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int, *const c_char),
     pub mod_dump_ir: unsafe extern "C" fn(*mut FtlcMod),
     pub mod_add_global: unsafe extern "C" fn(
@@ -304,7 +343,9 @@ pub struct FtlcApi {
     ) -> *mut FtlcFn,
     pub func_set_inline_hint: unsafe extern "C" fn(*mut FtlcFn, c_int, c_int),
     pub func_set_sret_size: unsafe extern "C" fn(*mut FtlcFn, u32),
+    pub func_set_a64_sret: unsafe extern "C" fn(*mut FtlcFn),
     pub func_set_param_attrs: unsafe extern "C" fn(*mut FtlcFn, i32, c_int, u32, c_int, c_int),
+    pub func_set_param_align_even: unsafe extern "C" fn(*mut FtlcFn, i32),
     pub func_set_link_section: unsafe extern "C" fn(*mut FtlcMod, *mut FtlcFn, *const c_char, c_int),
     pub global_set_link_section: unsafe extern "C" fn(*mut FtlcMod, i32, *const c_char, c_int),
     pub block_set_cold: unsafe extern "C" fn(*mut FtlcBlock, c_int),
@@ -348,7 +389,11 @@ pub struct FtlcApi {
     pub emit_call_indirect_stack: unsafe extern "C" fn(
         *mut FtlcMod, *mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, *const *mut FtlcInst, usize, u64,
     ) -> *mut FtlcInst,
+    pub emit_call_indirect_a64: unsafe extern "C" fn(
+        *mut FtlcMod, *mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, *const *mut FtlcInst, usize, u64, u64, c_int,
+    ) -> *mut FtlcInst,
     pub emit_call_hi: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst) -> *mut FtlcInst,
+    pub emit_call_ret_reg: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, u32) -> *mut FtlcInst,
     pub emit_gop: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, i64, *mut FtlcInst, *mut FtlcInst) -> *mut FtlcInst,
     pub emit_rdtsc: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock) -> *mut FtlcInst,
     pub emit_phi: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8) -> *mut FtlcInst,
@@ -375,6 +420,7 @@ pub struct FtlcApi {
     pub emit_ret_void: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock),
     pub emit_ret: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, *mut FtlcInst),
     pub emit_ret2: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, *mut FtlcInst, *mut FtlcInst),
+    pub emit_ret_multi: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, *const *mut FtlcInst, usize),
     pub emit_unreachable: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock),
     pub mod_compile: unsafe extern "C" fn(*mut FtlcMod, c_int, *mut FtlcObjResult) -> c_int,
     pub mod_compile_to_fd: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int) -> c_int,
@@ -387,22 +433,29 @@ unsafe impl Sync for FtlcApi {}
 static GLOBAL_API: OnceLock<FtlcApi> = OnceLock::new();
 
 fn find_backend_lib() -> PathBuf {
+    let lib_name = if cfg!(target_os = "macos") {
+        "libftlc_backend.dylib"
+    } else {
+        "libftlc_backend.so"
+    };
     if let Ok(p) = std::env::var("FTLC_BACKEND_LIB") {
         let pb = PathBuf::from(p);
         if pb.exists() {
             return pb;
         }
     }
+    let rel = format!("build/{lib_name}");
+    let rel_root = format!("../../build/{lib_name}");
     let candidates = [
-        PathBuf::from("build/libftlc_backend.so"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/libftlc_backend.so"),
+        PathBuf::from(&rel),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_root),
     ];
     for c in candidates {
         if c.exists() {
             return c;
         }
     }
-    PathBuf::from("libftlc_backend.so")
+    PathBuf::from(lib_name)
 }
 
 impl FtlcApi {
@@ -410,7 +463,7 @@ impl FtlcApi {
         GLOBAL_API.get_or_init(|| {
             let path = find_backend_lib();
             Self::load(&path).unwrap_or_else(|e| {
-                panic!("Failed to load libftlc_backend.so from {}: {e}", path.display())
+                panic!("Failed to load ftlc backend library from {}: {e}", path.display())
             })
         })
     }
@@ -427,6 +480,7 @@ impl FtlcApi {
                 mod_new: sym!(b"ftlc_mod_new\0"),
                 mod_free: sym!(b"ftlc_mod_free\0"),
                 mod_set_isa: sym!(b"ftlc_mod_set_isa\0"),
+                mod_set_a64_isa: sym!(b"ftlc_mod_set_a64_isa\0"),
                 mod_set_debug_options: sym!(b"ftlc_mod_set_debug_options\0"),
                 mod_dump_ir: sym!(b"ftlc_mod_dump_ir\0"),
                 mod_add_global: sym!(b"ftlc_mod_add_global\0"),
@@ -438,7 +492,9 @@ impl FtlcApi {
                 mod_add_func: sym!(b"ftlc_mod_add_func\0"),
                 func_set_inline_hint: sym!(b"ftlc_func_set_inline_hint\0"),
                 func_set_sret_size: sym!(b"ftlc_func_set_sret_size\0"),
+                func_set_a64_sret: sym!(b"ftlc_func_set_a64_sret\0"),
                 func_set_param_attrs: sym!(b"ftlc_func_set_param_attrs\0"),
+                func_set_param_align_even: sym!(b"ftlc_func_set_param_align_even\0"),
                 func_set_link_section: sym!(b"ftlc_func_set_link_section\0"),
                 global_set_link_section: sym!(b"ftlc_global_set_link_section\0"),
                 block_set_cold: sym!(b"ftlc_block_set_cold\0"),
@@ -468,7 +524,9 @@ impl FtlcApi {
                 emit_call: sym!(b"ftlc_emit_call\0"),
                 emit_call_indirect: sym!(b"ftlc_emit_call_indirect\0"),
                 emit_call_indirect_stack: sym!(b"ftlc_emit_call_indirect_stack\0"),
+                emit_call_indirect_a64: sym!(b"ftlc_emit_call_indirect_a64\0"),
                 emit_call_hi: sym!(b"ftlc_emit_call_hi\0"),
+                emit_call_ret_reg: sym!(b"ftlc_emit_call_ret_reg\0"),
                 emit_gop: sym!(b"ftlc_emit_gop\0"),
                 emit_rdtsc: sym!(b"ftlc_emit_rdtsc\0"),
                 emit_phi: sym!(b"ftlc_emit_phi\0"),
@@ -485,6 +543,7 @@ impl FtlcApi {
                 emit_ret_void: sym!(b"ftlc_emit_ret_void\0"),
                 emit_ret: sym!(b"ftlc_emit_ret\0"),
                 emit_ret2: sym!(b"ftlc_emit_ret2\0"),
+                emit_ret_multi: sym!(b"ftlc_emit_ret_multi\0"),
                 emit_unreachable: sym!(b"ftlc_emit_unreachable\0"),
                 mod_compile: sym!(b"ftlc_mod_compile\0"),
                 mod_compile_to_fd: sym!(b"ftlc_mod_compile_to_fd\0"),
@@ -518,6 +577,18 @@ impl Module {
 
     pub fn set_isa(&mut self, avx2: bool, fma: bool, popcnt: bool) {
         unsafe { (self.api.mod_set_isa)(self.raw, avx2 as c_int, fma as c_int, popcnt as c_int) };
+    }
+
+    pub fn set_a64_isa(&mut self, lse: bool, crc: bool, crypto: bool, is_macos: bool) {
+        unsafe {
+            (self.api.mod_set_a64_isa)(
+                self.raw,
+                lse as c_int,
+                crc as c_int,
+                crypto as c_int,
+                is_macos as c_int,
+            )
+        };
     }
 
     pub fn set_debug_options(&mut self, emit_debug_lines: bool, emit_unwind_tables: bool, personality_sym: Option<&str>) {
@@ -607,8 +678,16 @@ impl Module {
         unsafe { (self.api.func_set_sret_size)(f, sret_size) };
     }
 
+    pub fn func_set_a64_sret(&mut self, f: *mut FtlcFn) {
+        unsafe { (self.api.func_set_a64_sret)(f) };
+    }
+
     pub fn func_set_param_attrs(&mut self, f: *mut FtlcFn, param_idx: i32, is_restrict: bool, deref_bytes: u32, is_nonnull: bool, is_on_stack: bool) {
         unsafe { (self.api.func_set_param_attrs)(f, param_idx, is_restrict as c_int, deref_bytes, is_nonnull as c_int, is_on_stack as c_int) };
+    }
+
+    pub fn func_set_param_align_even(&mut self, f: *mut FtlcFn, param_idx: i32) {
+        unsafe { (self.api.func_set_param_align_even)(f, param_idx) };
     }
 
     pub fn func_set_link_section(&mut self, f: *mut FtlcFn, section: Option<&str>, is_used: bool) {
@@ -684,13 +763,17 @@ impl Module {
     }
 
     pub fn compile_to_elf_object(&mut self, opt_level: i32, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
+        self.compile_to_object(opt_level, ObjFormat::ElfX86_64, debug_meta)
+    }
+
+    pub fn compile_to_object(&mut self, opt_level: i32, format: ObjFormat, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
         let mut res = std::mem::MaybeUninit::<FtlcObjResult>::zeroed();
         let rc = unsafe { (self.api.mod_compile)(self.raw, opt_level, res.as_mut_ptr()) };
         if rc != 0 {
             return Err(format!("ftlc_mod_compile returned {rc}"));
         }
         let mut res = unsafe { res.assume_init() };
-        let bytes = obj_writer::write_elf_object(&res, debug_meta);
+        let bytes = obj_writer::write_object(&res, format, debug_meta);
         unsafe { (self.api.obj_result_free)(&mut res) };
         bytes
     }
