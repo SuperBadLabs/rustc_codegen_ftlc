@@ -96,9 +96,13 @@ jobs:
         run: |
           git clone --depth 1 --branch "${FTLC_VERSION}" https://github.com/rysana-os/ftlc.git ftlc
 
-      - name: Build libftlc_backend.dylib (Apple Clang arm64)
+      - name: Install Homebrew LLVM (Clang 18+ for FTLC C++23)
         run: |
-          bash capi/build_backend.sh
+          brew install llvm
+
+      - name: Build libftlc_backend.dylib (LLVM Clang arm64)
+        run: |
+          CXX="$(brew --prefix llvm)/bin/clang++" bash capi/build_backend.sh
 
       - name: Build workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc)
         run: |

@@ -52,8 +52,13 @@ python3 "$ROOT/patches/apply_backend_patch.py" "$FTLC_DIR"
 
 if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
     CXX_BIN="${CXX:-clang++}"
+    EXTRA_FLAGS=()
+    if [[ "$CXX_BIN" != "clang++" && "$CXX_BIN" != "/usr/bin/clang++" ]]; then
+        EXTRA_FLAGS+=(-isysroot "$(xcrun --show-sdk-path)")
+    fi
     echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
-    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC \
+    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
+        "${EXTRA_FLAGS[@]}" \
         -DFTL_ARCH_A64 -DFTL_OS_MACOS -D__ftl_host_os__=1 \
         -install_name @rpath/libftlc_backend.dylib \
         -I"$FTLC_DIR/src" \
@@ -62,6 +67,7 @@ if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
         -o "$OUT_DIR/libftlc_backend.dylib"
     ls -lh "$OUT_DIR/libftlc_backend.dylib"
     file "$OUT_DIR/libftlc_backend.dylib"
+    otool -L "$OUT_DIR/libftlc_backend.dylib"
     echo "==> Done!"
     exit 0
 fi
@@ -69,7 +75,7 @@ fi
 if [[ "$OS" == "Linux" && "$ARCH" == "aarch64" ]]; then
     CXX_BIN="${CXX:-g++}"
     echo "==> Building $OUT_DIR/libftlc_backend.so (aarch64 Linux) with $CXX_BIN (-O3 -shared)"
-    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC \
+    "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \
         -DFTL_ARCH_A64 -DFTL_OS_LINUX \
         -I"$FTLC_DIR/src" \
         -I"$ROOT/capi" \
