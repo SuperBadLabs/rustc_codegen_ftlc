@@ -16,6 +16,7 @@ extern crate rustc_target;
 
 mod abi;
 mod allocator;
+mod array_simd;
 mod intrinsics_ext;
 mod mir_lower;
 mod statics;
@@ -97,7 +98,7 @@ impl CodegenBackend for FtlcCodegenBackend {
 
         let mut compiled_modules = Vec::with_capacity(cgus.len());
         let total_items: usize = cgus.iter().map(|c| c.items().len()).sum();
-        let merge_cgus = opt_level >= 2 && tcx.sess.opts.incremental.is_none() && cgus.len() > 1 && total_items <= 6000;
+        let merge_cgus = opt_level >= 2 && tcx.sess.opts.incremental.is_none() && cgus.len() > 1 && total_items <= 20000;
         let cpu = self.target_cpu(tcx.sess);
         let enable_avx2 = cpu != "x86-64";
 

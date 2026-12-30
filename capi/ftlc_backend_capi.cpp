@@ -16,6 +16,10 @@ struct FtlcMod {
     Function* indirect_sentinel = nullptr;
     UnorderedMap<const Function*, i32> func_addr_globals;
     UnorderedMap<const Function*, uint8_t> func_export_kind;
+    UnorderedMap<const Function*, std::string> func_sections;
+    UnorderedMap<const Function*, uint8_t> func_used;
+    UnorderedMap<int32_t, std::string> global_sections;
+    UnorderedMap<int32_t, uint8_t> global_used;
 
     ~FtlcMod() {
         for (Function* f : owned_funcs) delete f;
@@ -127,6 +131,7 @@ FtlcMod* ftlc_mod_new(void) {
     auto* m = new FtlcMod;
     m->mod.object_mode = true;
     m->mod.reactor = true;
+    m->mod.gnu_vectors = true;
     m->mod.main = nullptr;
     m->mod.popcnt = true;
     m->mod.avx2 = true;
@@ -247,13 +252,16 @@ FtlcFn* ftlc_mod_add_func(
     for (size_t k = 0; k < n_params; ++k) f->params.push_back(to_ty(param_tys[k]));
     f->user_body = !is_extern;
     f->undefined = is_extern != 0;
+    f->is_variadic = is_extern == 2;
     if (is_extern) {
         const String& n = f->name;
         if (n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp" || n == "bcmp"
             || n == "strlen" || n == "strcmp" || n == "strncmp" || n == "fma" || n == "fmaf") {
             f->is_runtime = true;
+            f->is_variadic = false;
         } else if (n == "abort" || n == "exit" || n == "_exit" || n == "_Exit") {
             f->is_runtime = true;
+            f->is_variadic = false;
             f->attrs |= FnAttr::NoReturn | FnAttr::Cold;
         }
     }
@@ -276,6 +284,64 @@ void ftlc_func_set_inline_hint(FtlcFn* f, int always_inline, int no_inline) {
     if (no_inline & 1) fn->attrs |= FnAttr::NoInline;
     if (no_inline & 2) fn->attrs |= FnAttr::Cold;
     if (no_inline & 4) fn->attrs |= FnAttr::NoReturn;
+}
+
+void ftlc_func_set_sret_size(FtlcFn* f, uint32_t sret_size) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    fn->sret_size = sret_size;
+}
+
+void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull) {
+    if (param_idx < 0) return;
+    auto* fn = reinterpret_cast<Function*>(f);
+    size_t idx = size_t(param_idx);
+    if (is_restrict || is_nonnull) {
+        if (fn->restrict_params.size() <= idx) fn->restrict_params.resize(idx + 1, 0);
+        if (is_restrict) fn->restrict_params[idx] |= 1;
+        if (is_nonnull) fn->restrict_params[idx] |= 2;
+    }
+    if (deref_bytes > 0) {
+        if (fn->deref_params.size() <= idx) fn->deref_params.resize(idx + 1, 0);
+        fn->deref_params[idx] = deref_bytes;
+    }
+}
+
+void ftlc_func_set_link_section(FtlcMod* m, FtlcFn* f, const char* section, int is_used) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    if (section && section[0] != '\0') {
+        m->func_sections[fn] = section;
+    }
+    if (is_used) {
+        m->func_used[fn] = 1;
+        fn->attrs &= ~FnAttr::Internal;
+    }
+}
+
+void ftlc_global_set_link_section(FtlcMod* m, int32_t glob_idx, const char* section, int is_used) {
+    if (glob_idx < 0 || size_t(glob_idx) >= m->mod.globals.size()) return;
+    if (section && section[0] != '\0') {
+        m->global_sections[glob_idx] = section;
+    }
+    if (is_used) {
+        m->global_used[glob_idx] = 1;
+        m->mod.globals[size_t(glob_idx)].exported = true;
+    }
+}
+
+void ftlc_block_set_cold(FtlcBlock* b, int hard_cold) {
+    auto* blk = reinterpret_cast<Block*>(b);
+    if (hard_cold) {
+        blk->cold = true;
+    } else {
+        blk->hint_cold = true;
+    }
+}
+
+void ftlc_inst_set_flags(FtlcInst* i, uint8_t tbaa, int nsw, int inbounds) {
+    auto* inst = reinterpret_cast<Inst*>(i);
+    if (tbaa) inst->tbaa = tbaa;
+    if (nsw) inst->nsw = true;
+    if (inbounds) inst->inbounds = true;
 }
 
 FtlcBlock* ftlc_func_add_block(FtlcFn* f) {
@@ -415,6 +481,16 @@ FtlcInst* ftlc_emit_unop(FtlcFn* f, FtlcBlock* b, uint8_t unop, uint8_t ty, Ftlc
     }
     Inst* i = fn->new_inst(op, dst_ty);
     i->ops.push_back(src);
+    blk->append(i);
+    return reinterpret_cast<FtlcInst*>(i);
+}
+
+FtlcInst* ftlc_emit_fround(FtlcFn* f, FtlcBlock* b, uint8_t ty, int32_t mode, FtlcInst* x) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    auto* blk = reinterpret_cast<Block*>(b);
+    Inst* i = fn->new_inst(Op::FRound, to_ty(ty));
+    i->imm = i64(mode);
+    i->ops.push_back(reinterpret_cast<Inst*>(x));
     blk->append(i);
     return reinterpret_cast<FtlcInst*>(i);
 }
@@ -571,6 +647,7 @@ FtlcInst* ftlc_emit_atomic(
     switch (atomic_op) {
         case FTLC_ATOMIC_LOAD:  kind = AsmOp::AtomicLoad; break;
         case FTLC_ATOMIC_STORE: kind = AsmOp::AtomicXchg; break; // x86-64 SeqCst store via XCHG
+        case FTLC_ATOMIC_STORE_RELEASE: kind = AsmOp::AtomicStore; break; // x86-64 TSO Release/Relaxed mov
         case FTLC_ATOMIC_XCHG:  kind = AsmOp::AtomicXchg; break;
         case FTLC_ATOMIC_XADD:  kind = AsmOp::AtomicXadd; break;
         case FTLC_ATOMIC_AND:   kind = AsmOp::AtomicAnd;  break;
@@ -702,11 +779,70 @@ void ftlc_emit_unreachable(FtlcFn* f, FtlcBlock* b) {
     blk->append(i);
 }
 
+static void devirtualize_const_fn_calls(Module& mod) {
+    for (Function* f : mod.funcs) {
+        if (!f || f->blocks.empty()) continue;
+        // Collect allocas that have a single unambiguous Store (no address escape)
+        UnorderedMap<const Inst*, Inst*> unique_store;
+        UnorderedMap<const Inst*, bool> bad_alloca;
+        for (Block* b : f->blocks) {
+            for (Inst* i : b->insts) {
+                if (i->op == Op::Store && i->ops.size() == 2 && i->ops[0]->op == Op::Alloca) {
+                    const Inst* slot = i->ops[0];
+                    if (unique_store.find(slot) != unique_store.end()) {
+                        bad_alloca[slot] = true;
+                    } else {
+                        unique_store[slot] = i->ops[1];
+                    }
+                } else {
+                    for (size_t k = 0; k < i->ops.size(); ++k) {
+                        const Inst* op = i->ops[k];
+                        if (op && op->op == Op::Alloca && !(i->op == Op::Load && k == 0)) {
+                            bad_alloca[op] = true;
+                        }
+                    }
+                }
+            }
+        }
+        auto resolve_fn = [&](Inst* fp) -> Function* {
+            for (int step = 0; step < 6 && fp; ++step) {
+                if (fp->op == Op::Copy || fp->op == Op::Bitcast) {
+                    fp = fp->ops.empty() ? nullptr : fp->ops[0];
+                } else if (fp->op == Op::Load && !fp->ops.empty() && fp->ops[0]->op == Op::Alloca) {
+                    const Inst* slot = fp->ops[0];
+                    if (bad_alloca.find(slot) != bad_alloca.end()) return nullptr;
+                    auto it = unique_store.find(slot);
+                    if (it == unique_store.end()) return nullptr;
+                    fp = it->second;
+                } else {
+                    break;
+                }
+            }
+            if (!fp || fp->op != Op::GlobalAddr || fp->imm < 0) return nullptr;
+            size_t gidx = size_t(fp->imm);
+            if (gidx >= mod.globals.size()) return nullptr;
+            return mod.globals[gidx].func_target;
+        };
+        for (Block* b : f->blocks) {
+            for (Inst* i : b->insts) {
+                if (i->op != Op::Call || !i->callee || !i->callee->is_indirect_sentinel || i->ops.empty())
+                    continue;
+                Function* target = resolve_fn(i->ops[0]);
+                if (!target) continue;
+                i->callee = target;
+                i->ops.erase(i->ops.begin());
+            }
+        }
+    }
+}
+
 int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
     // Keep FTLC's internal worker pool single-threaded inside the self-hosted `0 %fs:` shared library.
     Ftl::set_jobs(1);
     std::memset(out, 0, sizeof(*out));
     auto* h = new FtlcObjHandle;
+
+    devirtualize_const_fn_calls(m->mod);
 
     // Rebuild CFG predecessors from successors and compute RPO before optimization
     for (Function* f : m->mod.funcs) {
@@ -739,14 +875,25 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
         auto it = m->func_export_kind.find(f);
         return (it != m->func_export_kind.end()) ? it->second : 1;
     };
+    std::vector<size_t> func_sec_idx;
     if (!link.func_spans.empty()) {
         h->funcs.reserve(link.func_spans.size());
+        func_sec_idx.reserve(link.func_spans.size());
         for (const auto& sp : link.func_spans) {
             i32 idx = i32(h->funcs.size());
             fn_index.emplace(sp.func, idx);
             h->owned_names.push_back(sp.func->name);
+            size_t sec_i = size_t(-1);
+            if (auto sit = m->func_sections.find(sp.func); sit != m->func_sections.end()) {
+                sec_i = h->owned_names.size();
+                h->owned_names.push_back(sit->second);
+            }
+            func_sec_idx.push_back(sec_i);
+            uint8_t used = 0;
+            if (auto uit = m->func_used.find(sp.func); uit != m->func_used.end()) used = uit->second;
             FtlcFuncSym fs{};
             fs.name = nullptr; // patched after vector is finalized
+            fs.link_section = nullptr;
             fs.offset = uint64_t(sp.func->text_pos);
             fs.size = sp.folded_into ? 0 : uint64_t(sp.span_size);
             fs.span_offset = sp.folded_into ? 0 : uint64_t(sp.span_start);
@@ -754,6 +901,7 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
             fs.align = sp.align ? sp.align : 16;
             fs.fold_target = -1;
             fs.exported = export_kind_of(sp.func);
+            fs.is_used = used;
             h->funcs.push_back(fs);
         }
         for (size_t k = 0; k < link.func_spans.size(); ++k) {
@@ -768,13 +916,23 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
         }
     } else {
         h->funcs.reserve(m->mod.funcs.size());
+        func_sec_idx.reserve(m->mod.funcs.size());
         for (Function* f : m->mod.funcs) {
             if (f->text_pos < 0) continue;
             i32 idx = i32(h->funcs.size());
             fn_index.emplace(f, idx);
             h->owned_names.push_back(f->name);
+            size_t sec_i = size_t(-1);
+            if (auto sit = m->func_sections.find(f); sit != m->func_sections.end()) {
+                sec_i = h->owned_names.size();
+                h->owned_names.push_back(sit->second);
+            }
+            func_sec_idx.push_back(sec_i);
+            uint8_t used = 0;
+            if (auto uit = m->func_used.find(f); uit != m->func_used.end()) used = uit->second;
             FtlcFuncSym fs{};
             fs.name = nullptr;
+            fs.link_section = nullptr;
             fs.offset = uint64_t(f->text_pos);
             fs.size = 0;
             fs.span_offset = uint64_t(f->text_pos);
@@ -782,6 +940,7 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
             fs.align = 16;
             fs.fold_target = -1;
             fs.exported = export_kind_of(f);
+            fs.is_used = used;
             h->funcs.push_back(fs);
         }
         if (!h->funcs.empty()) {
@@ -798,18 +957,31 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
         }
     }
 
+    std::vector<size_t> func_name_idx;
+    func_name_idx.reserve(h->funcs.size());
+    size_t cur_fn_name = 0;
+    for (size_t i = 0; i < h->funcs.size(); ++i) {
+        func_name_idx.push_back(cur_fn_name++);
+        if (func_sec_idx[i] != size_t(-1)) ++cur_fn_name;
+    }
+
     // Globals (includes constant pool globals added by Image::append)
     size_t n_globs = m->mod.globals.size();
     h->globals.resize(n_globs);
     h->glob_relocs.resize(n_globs);
     h->glob_data.resize(n_globs);
     std::vector<size_t> glob_name_idx(n_globs);
+    std::vector<size_t> glob_sec_idx(n_globs, size_t(-1));
     std::vector<size_t> glob_fref_idx(n_globs, size_t(-1));
 
     for (size_t i = 0; i < n_globs; ++i) {
         const Global& g = m->mod.globals[i];
         glob_name_idx[i] = h->owned_names.size();
         h->owned_names.push_back(g.name);
+        if (auto sit = m->global_sections.find(int32_t(i)); sit != m->global_sections.end()) {
+            glob_sec_idx[i] = h->owned_names.size();
+            h->owned_names.push_back(sit->second);
+        }
         if (g.func_target) {
             glob_fref_idx[i] = h->owned_names.size();
             h->owned_names.push_back(g.func_target->name);
@@ -907,12 +1079,14 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
 
     // Finalize all const char* pointers now that h->owned_names will not reallocate
     for (size_t i = 0; i < h->funcs.size(); ++i) {
-        h->funcs[i].name = h->owned_names[i].c_str();
+        h->funcs[i].name = h->owned_names[func_name_idx[i]].c_str();
+        h->funcs[i].link_section = func_sec_idx[i] != size_t(-1) ? h->owned_names[func_sec_idx[i]].c_str() : nullptr;
     }
     for (size_t i = 0; i < n_globs; ++i) {
         const Global& g = m->mod.globals[i];
         FtlcGlobalSym& gs = h->globals[i];
         gs.name = h->owned_names[glob_name_idx[i]].c_str();
+        gs.link_section = glob_sec_idx[i] != size_t(-1) ? h->owned_names[glob_sec_idx[i]].c_str() : nullptr;
         gs.data = h->glob_data[i].empty() ? nullptr : h->glob_data[i].data();
         gs.size = g.size;
         gs.align = g.align;
@@ -921,6 +1095,9 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
         gs.is_tls = g.tls ? 1 : 0;
         gs.exported = g.exported ? 1 : 0;
         gs.is_extern = g.is_extern ? 1 : 0;
+        uint8_t gused = 0;
+        if (auto uit = m->global_used.find(int32_t(i)); uit != m->global_used.end()) gused = uit->second;
+        gs.is_used = gused;
         gs.is_func_ref = g.func_target ? 1 : 0;
         gs.func_ref_name = glob_fref_idx[i] != size_t(-1) ? h->owned_names[glob_fref_idx[i]].c_str() : nullptr;
         gs.func_ref_extern = (g.func_target && g.func_target->undefined) ? 1 : 0;

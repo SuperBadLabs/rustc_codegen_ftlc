@@ -98,7 +98,8 @@ impl<'tcx> CodegenCx<'tcx> {
         if let Some(&f) = self.fn_by_name.get(name) {
             return f;
         }
-        let f = self.ftlc.add_func(name, ret, params, false, true);
+        // Unknown C signature: mark variadic-safe (is_extern=2 -> sets %eax = fi before call).
+        let f = self.ftlc.add_func_extern(name, ret, params, true);
         self.fn_by_name.insert(name.to_string(), f);
         f
     }
@@ -147,6 +148,25 @@ impl<'tcx> CodegenCx<'tcx> {
         let f = self
             .ftlc
             .add_func_ex(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, export_kind, false);
+        if lowered.has_sret && lowered.sret_size > 0 {
+            self.ftlc.func_set_sret_size(f, lowered.sret_size);
+        }
+        for (idx, pa) in lowered.param_attrs.iter().enumerate() {
+            if pa.noalias || pa.deref_bytes > 0 || pa.nonnull {
+                self.ftlc.func_set_param_attrs(f, idx as i32, pa.noalias, pa.deref_bytes, pa.nonnull);
+            }
+        }
+        if let InstanceKind::Item(def_id) = instance.def {
+            let cfa = self.tcx.codegen_fn_attrs(def_id);
+            let link_section = cfa.link_section.map(|s| s.as_str().to_string());
+            let is_used = cfa.flags.intersects(
+                rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::USED_COMPILER
+                    | rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::USED_LINKER,
+            );
+            if link_section.is_some() || is_used {
+                self.ftlc.func_set_link_section(f, link_section.as_deref(), is_used);
+            }
+        }
         self.apply_fn_attrs(instance, f, true);
         self.fn_map.insert(instance, f);
         self.fn_by_name.insert(sym, f);
@@ -163,10 +183,15 @@ impl<'tcx> CodegenCx<'tcx> {
             self.fn_map.insert(instance, f);
             return f;
         }
+        let inst_ty = instance.ty(self.tcx, self.typing_env());
+        let is_variadic = match inst_ty.kind() {
+            ty::FnDef(..) | ty::FnPtr(..) => inst_ty.fn_sig(self.tcx).c_variadic(),
+            _ => false,
+        };
         let lowered = self.fn_abi_of_instance(instance);
         let f = self
             .ftlc
-            .add_func(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, false, true);
+            .add_func_extern(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, is_variadic);
         self.apply_fn_attrs(instance, f, false);
         self.fn_map.insert(instance, f);
         self.fn_by_name.insert(sym, f);
@@ -204,11 +229,30 @@ impl<'tcx> CodegenCx<'tcx> {
             local_layouts: Vec::with_capacity(mir.local_decls.len()),
             sret_ptr: None,
             caller_location: None,
+            shared_trap_bb: None,
             bb_const_simd: HashMap::new(),
             bb_splat_scalar: HashMap::new(),
+            bb_fn_ptr: HashMap::new(),
+            cur_bb_stmts: std::ptr::null(),
+            cur_bb_stmts_len: 0,
+            cur_bb_stmt_idx: 0,
         };
 
         fx.lower_function();
+    }
+
+    pub(crate) fn is_elided_overflow_assert(&self, msg: &mir::AssertMessage<'tcx>) -> bool {
+        if self.tcx.sess.overflow_checks() {
+            return false;
+        }
+        matches!(
+            msg,
+            mir::AssertKind::Overflow(
+                MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Shl | MirBinOp::Shr,
+                _,
+                _,
+            ) | mir::AssertKind::OverflowNeg(_)
+        )
     }
 
     pub(crate) fn eval_const_int_operand(&self, instance: Instance<'tcx>, op: &Operand<'tcx>) -> Option<u128> {
@@ -312,12 +356,17 @@ pub(crate) struct FnCx<'a, 'tcx> {
     pub(crate) local_layouts: Vec<TyAndLayout<'tcx>>,
     pub(crate) sret_ptr: Option<*mut FtlcInst>,
     pub(crate) caller_location: Option<*mut FtlcInst>,
+    pub(crate) shared_trap_bb: Option<*mut FtlcBlock>,
     pub(crate) bb_const_simd: HashMap<Local, Vec<u64>>,
     pub(crate) bb_splat_scalar: HashMap<Local, (*mut FtlcInst, FtlcTy)>,
+    pub(crate) bb_fn_ptr: HashMap<Local, *mut FtlcFn>,
+    pub(crate) cur_bb_stmts: *const mir::Statement<'tcx>,
+    pub(crate) cur_bb_stmts_len: usize,
+    pub(crate) cur_bb_stmt_idx: usize,
 }
 
 impl<'a, 'tcx> FnCx<'a, 'tcx> {
-    fn monomorphize<T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy>(&self, value: T) -> T {
+    pub(crate) fn monomorphize<T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy>(&self, value: T) -> T {
         self.instance.instantiate_mir_and_normalize_erasing_regions(
             self.cx.tcx,
             self.cx.typing_env(),
@@ -625,6 +674,90 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
             }
         }
+        // Also recognize cross-BB constant SimdVector aggregates/repeats/transmutes
+        // (even if assigned multiple times across BBs when every assignment writes identical lanes).
+        let mut agg_const_simd: Vec<Option<Vec<u64>>> = vec![None; self.mir.local_decls.len()];
+        let mut agg_non_const = vec![false; self.mir.local_decls.len()];
+        let eval_int_c = |op: &Operand<'tcx>, map: &HashMap<Local, u128>| -> Option<u128> {
+            if let Some(v) = self.cx.eval_const_int_operand(self.instance, op) {
+                return Some(v);
+            }
+            if let Operand::Copy(sp) | Operand::Move(sp) = op {
+                if sp.projection.is_empty() {
+                    return map.get(&sp.local).copied();
+                }
+            }
+            None
+        };
+        for (bb, bb_data) in self.mir.basic_blocks.iter_enumerated() {
+            if self.bb_map[bb.as_usize()].is_null() {
+                continue;
+            }
+            for stmt in &bb_data.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (p, rv) = assign.as_ref();
+                    let l = p.local.as_usize();
+                    if !p.projection.is_empty() || addr_taken[l] {
+                        continue;
+                    }
+                    let dst_l = self.local_layouts[l];
+                    if !matches!(dst_l.backend_repr, BackendRepr::SimdVector { .. }) {
+                        continue;
+                    }
+                    let (n, et, _) = self.simd_info(dst_l);
+                    let mask = match ty_byte_size(et) {
+                        1 => 0xFFu64,
+                        2 => 0xFFFFu64,
+                        4 => 0xFFFF_FFFFu64,
+                        _ => u64::MAX,
+                    };
+                    let lanes = match rv {
+                        Rvalue::Repeat(op, _) => eval_int_c(op, &fn_const_int).map(|v| vec![(v as u64) & mask; n]),
+                        Rvalue::Aggregate(kind, fields)
+                            if matches!(kind.as_ref(), AggregateKind::Array(_) | AggregateKind::Adt(..))
+                                && fields.len() == n =>
+                        {
+                            let mut out = Vec::with_capacity(n);
+                            let mut ok = true;
+                            for fop in fields.iter() {
+                                if let Some(v) = eval_int_c(fop, &fn_const_int) {
+                                    out.push((v as u64) & mask);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok { Some(out) } else { None }
+                        }
+                        Rvalue::Cast(CastKind::Transmute, op @ Operand::Constant(_), _) => {
+                            self.extract_const_simd_lanes_with(op, dst_l, &fn_const_simd)
+                        }
+                        Rvalue::Use(op @ Operand::Constant(_), _) => {
+                            self.extract_const_simd_lanes_with(op, dst_l, &fn_const_simd)
+                        }
+                        _ => None,
+                    };
+                    match lanes {
+                        Some(ls) => match &agg_const_simd[l] {
+                            None => agg_const_simd[l] = Some(ls),
+                            Some(prev) if *prev == ls => {}
+                            Some(_) => agg_non_const[l] = true,
+                        },
+                        None => agg_non_const[l] = true,
+                    }
+                }
+            }
+            if let TerminatorKind::Call { destination, .. } = &bb_data.terminator.kind {
+                agg_non_const[destination.local.as_usize()] = true;
+            }
+        }
+        for (idx, lanes_opt) in agg_const_simd.into_iter().enumerate() {
+            if !addr_taken[idx] && !agg_non_const[idx] {
+                if let Some(lanes) = lanes_opt {
+                    fn_const_simd.entry(Local::from_usize(idx)).or_insert(lanes);
+                }
+            }
+        }
         // 3 passes to handle direct const -> transmute/copy chains
         for _ in 0..3 {
             for (idx, rv_opt) in single_rhs.iter().enumerate() {
@@ -646,17 +779,32 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             fn_const_simd.insert(local, lanes);
                         }
                     }
-                    Rvalue::Cast(CastKind::Transmute, Operand::Copy(sp) | Operand::Move(sp), _) if sp.projection.is_empty() => {
-                        let src_l = self.local_layouts[sp.local.as_usize()];
-                        if dst_l.size == src_l.size {
-                            if let Some(lanes) = self.retype_const_simd_lanes(sp.local, src_l, dst_l, &fn_const_simd) {
-                                fn_const_simd.insert(local, lanes);
+                    Rvalue::Cast(CastKind::Transmute, op, _) => {
+                        let lanes = match op {
+                            Operand::Copy(sp) | Operand::Move(sp) if sp.projection.is_empty() => {
+                                let src_l = self.local_layouts[sp.local.as_usize()];
+                                if dst_l.size == src_l.size {
+                                    self.retype_const_simd_lanes(sp.local, src_l, dst_l, &fn_const_simd)
+                                } else {
+                                    None
+                                }
                             }
+                            Operand::Constant(_) => self.extract_const_simd_lanes_with(op, dst_l, &fn_const_simd),
+                            _ => None,
+                        };
+                        if let Some(lanes) = lanes {
+                            fn_const_simd.insert(local, lanes);
                         }
                     }
                     _ => {}
                 }
             }
+        }
+
+        // Fast path: whole-function linear chains of integer_min/integer_max, cmp_le diamonds,
+        // or overflow-elided arithmetic/shift chains feeding a 16B/32B fixed-size array return.
+        if self.try_lower_whole_fn_array_chain() {
+            return;
         }
 
         for (bb, bb_data) in self.mir.basic_blocks.iter_enumerated() {
@@ -667,9 +815,22 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             self.cur_bb = fbb;
             self.bb_const_simd = fn_const_simd.clone();
             self.bb_splat_scalar.clear();
-            for stmt in &bb_data.statements {
-                self.lower_stmt(stmt);
+            self.bb_fn_ptr.clear();
+            self.cur_bb_stmts = bb_data.statements.as_ptr();
+            self.cur_bb_stmts_len = bb_data.statements.len();
+            let mut stmt_idx = 0usize;
+            while stmt_idx < bb_data.statements.len() {
+                self.cur_bb_stmt_idx = stmt_idx;
+                if let Some(next_idx) = self.try_lower_consecutive_store_casts(&bb_data.statements, stmt_idx) {
+                    stmt_idx = next_idx;
+                    continue;
+                }
+                self.lower_stmt(&bb_data.statements[stmt_idx]);
+                stmt_idx += 1;
             }
+            self.cur_bb_stmts = std::ptr::null();
+            self.cur_bb_stmts_len = 0;
+            self.cur_bb_stmt_idx = 0;
             self.lower_terminator(&bb_data.terminator);
         }
     }
@@ -1039,7 +1200,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
-    fn lower_place(&mut self, place: Place<'tcx>) -> PlaceRef<'tcx> {
+    pub(crate) fn lower_place(&mut self, place: Place<'tcx>) -> PlaceRef<'tcx> {
         let mut layout = self.local_layouts[place.local.as_usize()];
         let mut ptr = self.local_slots[place.local.as_usize()]
             .unwrap_or_else(|| self.emit_const(FtlcTy::I64, 0));
@@ -1103,6 +1264,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             self.emit_binop(BinOp::Mul, FtlcTy::I64, idx64, c)
                         };
                         ptr = self.emit_binop(BinOp::Add, FtlcTy::I64, ptr, byte_off);
+                        unsafe { (self.api.inst_set_flags)(ptr, 0, 0, 1) };
                     }
                     extra = None;
                     layout = elem_layout;
@@ -1127,6 +1289,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     };
                     if elem_sz > 0 {
                         ptr = self.emit_binop(BinOp::Add, FtlcTy::I64, ptr, byte_off);
+                        unsafe { (self.api.inst_set_flags)(ptr, 0, 0, 1) };
                     }
                     extra = None;
                     layout = elem_layout;
@@ -1354,6 +1517,55 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.bb_const_simd.remove(&place.local);
                 self.bb_splat_scalar.remove(&place.local);
                 if place.projection.is_empty() {
+                    match rvalue {
+                        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _), op, _) => {
+                            let op_ty = self.monomorphize(op.ty(self.mir, self.cx.tcx));
+                            if let ty::FnDef(def_id, args) = op_ty.kind() {
+                                let inst = Instance::expect_resolve(
+                                    self.cx.tcx,
+                                    self.cx.typing_env(),
+                                    def_id,
+                                    args.skip_binder(),
+                                    rustc_span::DUMMY_SP,
+                                );
+                                let target = self.cx.get_or_declare_fn(inst);
+                                self.bb_fn_ptr.insert(place.local, target);
+                            } else {
+                                self.bb_fn_ptr.remove(&place.local);
+                            }
+                        }
+                        Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ClosureFnPointer(_), _), op, _) => {
+                            let op_ty = self.monomorphize(op.ty(self.mir, self.cx.tcx));
+                            if let ty::Closure(def_id, args) = op_ty.kind() {
+                                let inst = Instance::resolve_closure(self.cx.tcx, def_id, args, ty::ClosureKind::FnOnce);
+                                let target = self.cx.get_or_declare_fn(inst);
+                                self.bb_fn_ptr.insert(place.local, target);
+                            } else {
+                                self.bb_fn_ptr.remove(&place.local);
+                            }
+                        }
+                        Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp), _) if sp.projection.is_empty() => {
+                            if let Some(&t) = self.bb_fn_ptr.get(&sp.local) {
+                                self.bb_fn_ptr.insert(place.local, t);
+                            } else {
+                                self.bb_fn_ptr.remove(&place.local);
+                            }
+                        }
+                        _ => {
+                            self.bb_fn_ptr.remove(&place.local);
+                        }
+                    }
+                }
+                match rvalue {
+                    Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, ref_p) => {
+                        self.bb_fn_ptr.remove(&ref_p.local);
+                    }
+                    Rvalue::RawPtr(kind, ref_p) if matches!(kind, mir::RawPtrKind::Mut) => {
+                        self.bb_fn_ptr.remove(&ref_p.local);
+                    }
+                    _ => {}
+                }
+                if place.projection.is_empty() {
                     if let Rvalue::Use(op, _) = rvalue {
                         let dst_l = self.local_layouts[place.local.as_usize()];
                         if matches!(dst_l.backend_repr, BackendRepr::SimdVector { .. }) {
@@ -1503,6 +1715,15 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 if elem_sz == 0 || n == 0 {
                     return;
                 }
+                if self.try_emit_array_splat_val(
+                    dst.ptr,
+                    dst.layout.align.bytes().max(1) as u32,
+                    elem_layout.ty,
+                    n,
+                    op,
+                ) {
+                    return;
+                }
                 if n > 16 {
                     let is_zero_const = match op {
                         Operand::Constant(cbox) => matches!(
@@ -1627,6 +1848,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             Rvalue::Aggregate(kind_box, fields) => match kind_box.as_ref() {
                 AggregateKind::Array(elem_ty) => {
+                    let bb_stmts: &[mir::Statement<'tcx>] = if !self.cur_bb_stmts.is_null() && self.cur_bb_stmt_idx > 0 && self.cur_bb_stmt_idx <= self.cur_bb_stmts_len {
+                        unsafe { std::slice::from_raw_parts(self.cur_bb_stmts, self.cur_bb_stmt_idx) }
+                    } else {
+                        &[]
+                    };
+                    if self.try_lower_array_aggregate_simd(
+                        dst.ptr,
+                        dst.layout.align.bytes().max(1) as u32,
+                        *elem_ty,
+                        fields.raw.as_slice(),
+                        bb_stmts,
+                    ) {
+                        return;
+                    }
                     let elem_layout = self.cx.layout_of(self.monomorphize(*elem_ty));
                     let elem_sz = elem_layout.size.bytes();
                     for (i, fop) in fields.iter().enumerate() {
@@ -2072,6 +2307,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         }
                     }
                     _ => {
+                        if let (Some(st), Some(dt)) = (abi::layout_scalar_ty(src), abi::layout_scalar_ty(dst)) {
+                            if matches!((st, dt), (FtlcTy::F32, FtlcTy::I32) | (FtlcTy::I32, FtlcTy::F32) | (FtlcTy::F64, FtlcTy::I64) | (FtlcTy::I64, FtlcTy::F64)) {
+                                let (vi, _) = self.val_as_scalar(val, src);
+                                return Val::Scalar(self.emit_unop(UnOp::Bitcast, dt, vi), dt);
+                            }
+                        }
                         let p = self.val_as_ptr(val, src);
                         self.load_val_from_ptr(p, dst)
                     }
@@ -2286,8 +2527,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     }
                 }
             }
-            TerminatorKind::Assert { cond, expected, target, .. } => {
+            TerminatorKind::Assert { cond, expected, target, msg, .. } => {
                 let ok_bb = self.bb_map[target.as_usize()];
+                if self.cx.is_elided_overflow_assert(msg.as_ref()) {
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, ok_bb) };
+                    return;
+                }
                 if let Some(val) = self.cx.eval_const_int_operand(self.instance, cond) {
                     if (val != 0) == *expected {
                         unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, ok_bb) };
@@ -2297,20 +2542,28 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (v, l) = self.lower_operand(cond);
                 let (vi, vt) = self.val_as_scalar(v, l);
                 let cond32 = self.coerce_int(vi, vt, FtlcTy::I32, false);
-                let trap_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                let trap_bb = match self.shared_trap_bb {
+                    Some(tb) => tb,
+                    None => {
+                        let tb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                        unsafe { (self.api.block_set_cold)(tb, 1) };
+                        let saved = self.cur_bb;
+                        self.cur_bb = tb;
+                        let abort_fn = self.cx.get_abort_fn();
+                        unsafe {
+                            (self.api.emit_call)(self.ftlc_fn, self.cur_bb, abort_fn, FtlcTy::None as u8, std::ptr::null(), 0);
+                            (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
+                        }
+                        self.cur_bb = saved;
+                        self.shared_trap_bb = Some(tb);
+                        tb
+                    }
+                };
                 if *expected {
                     unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, cond32, ok_bb, trap_bb) };
                 } else {
                     unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, cond32, trap_bb, ok_bb) };
                 }
-                let saved = self.cur_bb;
-                self.cur_bb = trap_bb;
-                let abort_fn = self.cx.get_abort_fn();
-                unsafe {
-                    (self.api.emit_call)(self.ftlc_fn, self.cur_bb, abort_fn, FtlcTy::None as u8, std::ptr::null(), 0);
-                    (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
-                }
-                self.cur_bb = saved;
             }
             TerminatorKind::Call { func, args, destination, target, fn_span, .. } => {
                 self.lower_call(func, args, *destination, *target, *fn_span);
@@ -2882,6 +3135,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
             }
             TerminatorKind::Unreachable | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_) => unsafe {
+                if self.cur_bb != self.bb_map[0] {
+                    (self.api.block_set_cold)(self.cur_bb, 1);
+                }
                 (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
             },
             other => panic!("unsupported TerminatorKind in FTLC backend: {other:?}"),
@@ -2968,6 +3224,39 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     return;
                 }
                 panic!("unsupported LLVM intrinsic: {}", sym.as_str());
+            }
+
+            if matches!(fn_sig.abi(), rustc_abi::ExternAbi::C { .. }) {
+                if self.cx.has_avx2 && args.len() == 1 {
+                    let sym_name = self.cx.tcx.symbol_name(inst).name;
+                    let round_intr = match sym_name {
+                        "floorf" => Some("floorf32"),
+                        "floor" => Some("floorf64"),
+                        "ceilf" => Some("ceilf32"),
+                        "ceil" => Some("ceilf64"),
+                        "truncf" => Some("truncf32"),
+                        "trunc" => Some("truncf64"),
+                        "rintf" => Some("round_ties_even_f32"),
+                        "rint" => Some("round_ties_even_f64"),
+                        "roundf" => Some("roundf32"),
+                        "round" => Some("roundf64"),
+                        _ => None,
+                    };
+                    if let Some(iname) = round_intr {
+                        let a_ty = self.monomorphize(args[0].node.ty(self.mir, self.cx.tcx));
+                        let ok = (iname.ends_with("f32") && a_ty == self.cx.tcx.types.f32)
+                            || (iname.ends_with("f64") && a_ty == self.cx.tcx.types.f64);
+                        if ok && self.try_lower_intrinsic(iname, inst.args, args, dst_ref, destination) {
+                            if let Some(t) = target {
+                                let tbb = self.bb_map[t.as_usize()];
+                                unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, tbb) };
+                            } else {
+                                unsafe { (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb) };
+                            }
+                            return;
+                        }
+                    }
+                }
             }
 
             // Direct inline lowering of ultra-hot core primitives (`read_unaligned`,
@@ -3087,9 +3376,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 call_abi = self.cx.fn_abi_of_instance_with_extra(inst, extra_args);
             }
         } else if let ty::FnPtr(sig_tys, hdr) = func_ty.kind() {
-            let (fv, fl) = self.lower_operand(func);
-            let (fp, _) = self.val_as_scalar(fv, fl);
-            indirect_ptr = Some(fp);
+            let devirt = match func {
+                Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                    self.bb_fn_ptr.get(&p.local).copied()
+                }
+                _ => None,
+            };
+            if let Some(callee) = devirt {
+                direct_fn = Some(callee);
+            } else {
+                let (fv, fl) = self.lower_operand(func);
+                let (fp, _) = self.val_as_scalar(fv, fl);
+                indirect_ptr = Some(fp);
+            }
             call_abi = self.cx.fn_abi_of_fn_ptr_with_extra(sig_tys.with(hdr), extra_args);
         } else {
             panic!("unsupported call callee type {func_ty:?}");
@@ -3262,7 +3561,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.store_val_to_ptr(dst.ptr, dst.layout, v);
                 true
             }
-            "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => true,
+            "cold_path" => {
+                if self.cur_bb != self.bb_map[0] {
+                    unsafe { (self.api.block_set_cold)(self.cur_bb, 1) };
+                }
+                true
+            }
+            "assume" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => true,
             "abort" | "abort_immediate" => {
                 let f = self.cx.get_abort_fn();
                 unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, FtlcTy::None as u8, std::ptr::null(), 0) };
@@ -3816,25 +4121,70 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             | "logf32" | "logf64" | "log2f32" | "log2f64" | "log10f32" | "log10f64" => {
                 let is_f32 = name.ends_with("f32");
                 let ft = if is_f32 { FtlcTy::F32 } else { FtlcTy::F64 };
-                let cname = match name {
-                    "floorf32" => "floorf", "floorf64" => "floor",
-                    "ceilf32" => "ceilf", "ceilf64" => "ceil",
-                    "truncf32" => "truncf", "truncf64" => "trunc",
-                    "roundf32" => "roundf", "roundf64" => "round",
-                    "round_ties_even_f32" => "rintf", "round_ties_even_f64" => "rint",
-                    "sinf32" => "sinf", "sinf64" => "sin",
-                    "cosf32" => "cosf", "cosf64" => "cos",
-                    "expf32" => "expf", "expf64" => "exp",
-                    "exp2f32" => "exp2f", "exp2f64" => "exp2",
-                    "logf32" => "logf", "logf64" => "log",
-                    "log2f32" => "log2f", "log2f64" => "log2",
-                    "log10f32" => "log10f", "log10f64" => "log10",
-                    _ => unreachable!(),
-                };
                 let (v, l) = self.lower_operand(&args[0].node);
                 let (vi, _) = self.val_as_scalar(v, l);
-                let f = self.cx.get_or_declare_extern_c(cname, ft, &[ft]);
-                let res = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, ft as u8, [vi].as_ptr(), 1) };
+                let res = if self.cx.has_avx2
+                    && matches!(
+                        name,
+                        "floorf32"
+                            | "floorf64"
+                            | "ceilf32"
+                            | "ceilf64"
+                            | "truncf32"
+                            | "truncf64"
+                            | "roundf32"
+                            | "roundf64"
+                            | "round_ties_even_f32"
+                            | "round_ties_even_f64"
+                    )
+                {
+                    match name {
+                        "round_ties_even_f32" | "round_ties_even_f64" => unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x08, vi)
+                        },
+                        "floorf32" | "floorf64" => unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x09, vi)
+                        },
+                        "ceilf32" | "ceilf64" => unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x0A, vi)
+                        },
+                        "truncf32" | "truncf64" => unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x0B, vi)
+                        },
+                        "roundf32" | "roundf64" => {
+                            let half_down = self.emit_fconst(
+                                ft,
+                                if is_f32 {
+                                    f64::from(f32::from_bits(0x3eff_ffff))
+                                } else {
+                                    f64::from_bits(0x3fdf_ffff_ffff_ffff)
+                                },
+                            );
+                            let signed_half = self.emit_binop(BinOp::FCopySign, ft, half_down, vi);
+                            let sum = self.emit_binop(BinOp::FAdd, ft, vi, signed_half);
+                            unsafe { (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x0B, sum) }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let cname = match name {
+                        "floorf32" => "floorf", "floorf64" => "floor",
+                        "ceilf32" => "ceilf", "ceilf64" => "ceil",
+                        "truncf32" => "truncf", "truncf64" => "trunc",
+                        "roundf32" => "roundf", "roundf64" => "round",
+                        "round_ties_even_f32" => "rintf", "round_ties_even_f64" => "rint",
+                        "sinf32" => "sinf", "sinf64" => "sin",
+                        "cosf32" => "cosf", "cosf64" => "cos",
+                        "expf32" => "expf", "expf64" => "exp",
+                        "exp2f32" => "exp2f", "exp2f64" => "exp2",
+                        "logf32" => "logf", "logf64" => "log",
+                        "log2f32" => "log2f", "log2f64" => "log2",
+                        "log10f32" => "log10f", "log10f64" => "log10",
+                        _ => unreachable!(),
+                    };
+                    let f = self.cx.get_or_declare_extern_c(cname, ft, &[ft]);
+                    unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, ft as u8, [vi].as_ptr(), 1) }
+                };
                 self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(res, ft));
                 true
             }
@@ -4101,11 +4451,25 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             "copy_nonoverlapping" | "copy" => {
                 let (sv, sl) = self.lower_operand(&args[0].node);
                 let (dv, dl) = self.lower_operand(&args[1].node);
-                let (cv, cl) = self.lower_operand(&args[2].node);
                 let (sp, _) = self.val_as_scalar(sv, sl);
                 let (dp, _) = self.val_as_scalar(dv, dl);
+                let elem_layout = self.cx.layout_of(substs.type_at(0));
+                let elem_sz = elem_layout.size.bytes() as i64;
+                if name == "copy_nonoverlapping" {
+                    if let Some(cnt) = self.cx.eval_const_int_operand(self.instance, &args[2].node) {
+                        if let Some(nb) = (cnt as u64).checked_mul(elem_sz as u64) {
+                            if nb == 0 {
+                                return true;
+                            }
+                            if nb <= 64 {
+                                self.emit_memcopy(dp, sp, nb as i64, elem_layout.align.bytes().max(1) as u32);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                let (cv, cl) = self.lower_operand(&args[2].node);
                 let (ci, ct) = self.val_as_scalar(cv, cl);
-                let elem_sz = self.cx.layout_of(substs.type_at(0)).size.bytes() as i64;
                 let c64 = self.coerce_int(ci, ct, FtlcTy::I64, false);
                 let nb = self.emit_binop(BinOp::Mul, FtlcTy::I64, c64, self.emit_const(FtlcTy::I64, elem_sz));
                 let cname = if name == "copy" { "memmove" } else { "memcpy" };

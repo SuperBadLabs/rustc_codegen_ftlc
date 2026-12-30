@@ -46,7 +46,7 @@ def patch(rel: str, old: str, new: str):
 patch(
     "src/ir/ir.h",
     "    bool weak_inline : 1 = false;\n    bool no_popcnt : 1 = false;\n",
-    "    bool weak_inline : 1 = false;\n    bool no_popcnt : 1 = false;\n    bool is_indirect_sentinel : 1 = false;\n",
+    "    bool weak_inline : 1 = false;\n    bool no_popcnt : 1 = false;\n    bool is_indirect_sentinel : 1 = false;\n    bool is_variadic : 1 = false;\n",
 )
 patch(
     "src/ir/ir.h",
@@ -336,13 +336,53 @@ patch(
         if (m.globals[g].readonly && !m.globals[g].is_extern) written[g] = 0;""",
 )
 
-# 4. src/ir/pipeline.cpp: preserve SysV ABI under object_mode
+# 4. src/ir/pipeline.cpp: preserve SysV ABI + post-inline devirtualization under object_mode
 patch(
     "src/ir/pipeline.cpp",
-    """    if (level >= 2) propagate_constant_arguments(m);
+    """    if (level >= 2 && inline_calls(m)) {
+        mark_allocators();
+        fold_unwritten_globals(m);
+    }
+    if (level >= 2) propagate_constant_arguments(m);
     pass_in_registers(m);
     if constexpr (target_has_two_word_return) return_in_registers(m);""",
-    """    if (!m.object_mode) {
+    """    if (level >= 2 && inline_calls(m)) {
+        mark_allocators();
+        fold_unwritten_globals(m);
+    }
+    if (m.object_mode && level >= 2) {
+        u32 devirt_count = 0;
+        for (Function* f : m.funcs) {
+            if (!f || f->blocks.empty()) continue;
+            for (Block* b : f->blocks) {
+                for (Inst* i : b->insts) {
+                    if (i->op != Op::Call || !i->callee || !i->callee->is_indirect_sentinel || i->ops.empty())
+                        continue;
+                    Inst* fp = i->ops[0];
+                    for (int step = 0; step < 4 && fp; ++step) {
+                        if (fp->op == Op::Copy || fp->op == Op::Bitcast)
+                            fp = fp->ops.empty() ? nullptr : fp->ops[0];
+                        else
+                            break;
+                    }
+                    if (!fp || fp->op != Op::GlobalAddr || fp->imm < 0 || usize(fp->imm) >= m.globals.size())
+                        continue;
+                    Function* target = m.globals[usize(fp->imm)].func_target;
+                    if (!target || target->params.size() != i->ops.size() - 1
+                        || (i->ty == Ty::None) != (target->ret_ty == Ty::None))
+                        continue;
+                    i->callee = target;
+                    i->ops.erase(i->ops.begin());
+                    ++devirt_count;
+                }
+            }
+        }
+        if (devirt_count > 0 && inline_calls(m)) {
+            mark_allocators();
+            fold_unwritten_globals(m);
+        }
+    }
+    if (!m.object_mode) {
         if (level >= 2) propagate_constant_arguments(m);
         pass_in_registers(m);
         if constexpr (target_has_two_word_return) return_in_registers(m);
@@ -664,7 +704,7 @@ patch(
                     out_.calls.push_back({a_.call(), i->callee});
                 }""",
     """                } else {
-                    if (mod_.object_mode && i->callee && i->callee->undefined) a_.mov_r_i32(RAX, u32(fi));
+                    if (mod_.object_mode && i->callee && i->callee->undefined && i->callee->is_variadic) a_.mov_r_i32(RAX, u32(fi));
                     out_.calls.push_back({a_.call(), i->callee});
                 }""",
 )
@@ -728,6 +768,404 @@ patch(
 
 void Executable::write(const char* path) {
 """,
+)
+
+# 7. src/ir/passes.h: raise split_local_max to 512 for Rust iterator/tuple aggregates
+patch(
+    "src/ir/passes.h",
+    "constexpr i64 split_local_max = 256;\n",
+    "constexpr i64 split_local_max = 512;\n",
+)
+
+# 8. src/ir/{alias.cpp,slp.cpp,loop_driver.h,branches.cpp}: pack nonnull as bit 1 of restrict_params (zero Function size increase!)
+patch(
+    "src/ir/alias.cpp",
+    "                        } else if (usize(i->imm) < f.restrict_params.size() && f.restrict_params[i->imm]) {\n",
+    "                        } else if (usize(i->imm) < f.restrict_params.size() && (f.restrict_params[i->imm] & 1)) {\n",
+)
+patch(
+    "src/ir/slp.cpp",
+    "            if (const Inst* t = x.t[k]; t->op == Op::Arg && usize(t->imm) < f_.restrict_params.size() && f_.restrict_params[t->imm]) base = t;\n",
+    "            if (const Inst* t = x.t[k]; t->op == Op::Arg && usize(t->imm) < f_.restrict_params.size() && (f_.restrict_params[t->imm] & 1)) base = t;\n",
+)
+patch(
+    "src/ir/loop_driver.h",
+    "    if (p->op == Op::Arg) return usize(p->imm) < f.restrict_params.size() && f.restrict_params[p->imm] ? p : nullptr;\n",
+    "    if (p->op == Op::Arg) return usize(p->imm) < f.restrict_params.size() && (f.restrict_params[p->imm] & 1) ? p : nullptr;\n",
+)
+patch(
+    "src/ir/branches.cpp",
+    """    auto refers = [&](const Inst* x) {
+        return x->op == Op::Arg && usize(x->imm) < f.deref_params.size() && f.deref_params[x->imm];
+    };
+    auto compare_value = [&](const Inst* c) -> int {
+        if (known.has(c) && known[c] >= 0) return known[c];
+        if (null_facts && !f.deref_params.empty() && (c->op == Op::Eq || c->op == Op::Ne) && c->ops.size() == 2
+            && c->ops[1]->is_const(0) && refers(c->ops[0]))
+            return c->op == Op::Ne;""",
+    """    auto refers = [&](const Inst* x) {
+        return x->op == Op::Arg
+            && ((usize(x->imm) < f.deref_params.size() && f.deref_params[x->imm])
+                || (usize(x->imm) < f.restrict_params.size() && (f.restrict_params[x->imm] & 2)));
+    };
+    auto compare_value = [&](const Inst* c) -> int {
+        if (known.has(c) && known[c] >= 0) return known[c];
+        if (null_facts && (!f.deref_params.empty() || !f.restrict_params.empty()) && (c->op == Op::Eq || c->op == Op::Ne)
+            && c->ops.size() == 2 && c->ops[1]->is_const(0) && refers(c->ops[0]))
+            return c->op == Op::Ne;""",
+)
+patch(
+    "src/ir/branches.cpp",
+    "                if (!x->is_const() && x->op != Op::Add && x->op != Op::Sub && known_nonzero(x)) return c->op == Op::Ne;\n",
+    "                if (!x->is_const() && x->op != Op::Add && x->op != Op::Sub && (known_nonzero(x) || (null_facts && refers(x)))) return c->op == Op::Ne;\n",
+)
+
+# 9. src/ir/pipeline.cpp: enable 2-4B small aggregate SROA under object_mode & scalarize_small_locals
+patch(
+    "src/ir/pipeline.cpp",
+    """static bool has_small_allocas(const Function& f) {
+    for (const Inst* i : f.blocks[0]->insts) {
+        if (i->op == Op::Alloca ? i->imm > 4 && i->imm <= split_local_max : !i->is_const() && i->op != Op::Arg)
+            return i->op == Op::Alloca;
+    }
+    return false;
+}""",
+    """static bool has_small_allocas(const Function& f) {
+    for (const Inst* i : f.blocks[0]->insts) {
+        if (i->op == Op::Alloca && i->imm >= 2 && i->imm <= split_local_max)
+            return true;
+    }
+    return false;
+}""",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    "        if (i->op == Op::Alloca && i->imm >= 5 && i->imm <= split_local_max) {\n",
+    "        if (i->op == Op::Alloca && i->imm >= 2 && i->imm <= split_local_max) {\n",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    "    if (!sroa(f, {.vectors = false, .fields = true, .promote = copies}) && !copies) return false;\n",
+    "    if (!sroa(f, {.vectors = false, .small = true, .fields = true, .promote = copies}) && !copies) return false;\n",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    """        if (sroa(f)) {
+            eliminate_dead_code(f);
+            thread_constant_branches(f);
+        }""",
+    """        if (sroa(f)) {
+            eliminate_dead_code(f);
+            thread_constant_branches(f);
+        }
+        if (m.object_mode && sroa(f, {.vectors = false, .scalars = true, .small = true, .fields = true})) {
+            eliminate_dead_code(f);
+            thread_constant_branches(f);
+        }""",
+)
+
+# 10. src/ir/memory.cpp: propagate vec_local_kind across local_base() & 16B/32B MemCopy chains (never V512!)
+patch(
+    "src/ir/memory.cpp",
+    """        if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V128 && i->ops[0]->op == Op::Alloca)
+            vec_local_kind[i->ops[0]] = 1, any_v128 = true;
+        else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V256 && i->ops[0]->op == Op::Alloca)
+            vec_local_kind[i->ops[0]] = 2, any_wide = true;
+        else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V512 && i->ops[0]->op == Op::Alloca)
+            vec_local_kind[i->ops[0]] = 3, any_wide = true;
+        else if (i->op == Op::MemCopy && i->align() == 16 && i->imm == 16)
+            for (Inst* o : i->ops)
+                if (o->op == Op::Alloca) vec_local_kind[o] = 1, any_v128 = true;
+    }
+    for (bool more = (any_v128 || any_wide) && !copy_blocks.empty(); more;) {
+        more = false;
+        for (Block* b : copy_blocks)
+            for (const Inst* m : b->insts) {
+                if (m->op != Op::MemCopy || (m->imm != 16 && m->imm != 32 && m->imm != 64)
+                    || m->ops[0]->op != Op::Alloca || m->ops[1]->op != Op::Alloca)
+                    continue;
+                u8 vk = m->imm == 16 ? 1 : m->imm == 32 ? 2 : 3;
+                u8 &d = vec_local_kind[m->ops[0]], &s = vec_local_kind[m->ops[1]];
+                if ((d == vk) != (s == vk) && !(d && s)) d = s = vk, more = true, any_v128 |= vk == 1;
+            }
+    }""",
+    """        if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V128) {
+            if (const Inst* a = local_base(i->ops[0])) vec_local_kind[a] = 1, any_v128 = true;
+        } else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V256) {
+            if (const Inst* a = local_base(i->ops[0])) vec_local_kind[a] = 2, any_wide = true;
+        } else if ((i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V512 && i->ops[0]->op == Op::Alloca) {
+            vec_local_kind[i->ops[0]] = 3, any_wide = true;
+        } else if (i->op == Op::MemCopy && i->align() == 16 && i->imm == 16) {
+            for (Inst* o : i->ops)
+                if (const Inst* a = local_base(o)) vec_local_kind[a] = 1, any_v128 = true;
+        }
+    }
+    for (bool more = (any_v128 || any_wide) && !copy_blocks.empty(); more;) {
+        more = false;
+        for (Block* b : copy_blocks)
+            for (const Inst* m : b->insts) {
+                if (m->op != Op::MemCopy || (m->imm != 16 && m->imm != 32))
+                    continue;
+                const Inst* da = local_base(m->ops[0]);
+                const Inst* sa = local_base(m->ops[1]);
+                if (!da || !sa) continue;
+                u8 vk = m->imm == 16 ? 1 : 2;
+                u8 &d = vec_local_kind[da], &s = vec_local_kind[sa];
+                if ((d == vk) != (s == vk) && !(d && s)) d = s = vk, more = true, any_v128 |= vk == 1;
+            }
+    }""",
+)
+patch(
+    "src/ir/memory.cpp",
+    """            for (u8 vk = 1; vk <= 3; ++vk)
+                if (m->imm == 8 << vk && m->align() < m->imm
+                    && (vec_local_kind[m->ops[0]] == vk || vec_local_kind[m->ops[1]] == vk))
+                    m->set_align(u64(m->imm));""",
+    """            for (u8 vk = 1; vk <= 3; ++vk) {
+                const Inst* da = vk <= 2 ? local_base(m->ops[0]) : (m->ops[0]->op == Op::Alloca ? m->ops[0] : nullptr);
+                const Inst* sa = vk <= 2 ? local_base(m->ops[1]) : (m->ops[1]->op == Op::Alloca ? m->ops[1] : nullptr);
+                if (m->imm == 8 << vk && m->align() < m->imm
+                    && ((da && vec_local_kind[da] == vk) || (sa && vec_local_kind[sa] == vk)))
+                    m->set_align(u64(m->imm));
+            }""",
+)
+
+# 11. src/ir/constants.cpp: fold vector Op::Eq + readonly global vector loads
+patch(
+    "src/ir/constants.cpp",
+    """            } else if (target_has_vec128_int && i->op == Op::VOp && !i->ops.empty()) {""",
+    """            } else if (i->op == Op::Load && is_ivec_ty(i->ty) && i->mem == i->ty && !i->ops.empty()) {
+                const Inst* ptr = i->ops[0];
+                i64 off = 0;
+                if (ptr->op == Op::Add && ptr->ops.size() == 2 && ptr->ops[1]->is_const()) {
+                    off = ptr->ops[1]->imm;
+                    ptr = ptr->ops[0];
+                }
+                if (ptr->op == Op::GlobalAddr && ptr->imm >= 0 && usize(ptr->imm) < m.globals.size()) {
+                    const Global& g = m.globals[usize(ptr->imm)];
+                    if (g.readonly && !g.is_extern && !g.zero && off >= 0 && u64(off) + size <= g.data.size()) {
+                        std::memcpy(out, g.data.data() + off, size);
+                        ok = true;
+                    }
+                }
+            } else if (i->op == Op::Eq && i->ops.size() == 2
+                       && is_ivec_ty(i->ops[0]->ty) && i->ops[0]->ty == i->ops[1]->ty
+                       && known[i->ops[0]->id] >= 0 && known[i->ops[1]->id] >= 0) {
+                u32 w = ty_size(i->mem);
+                if (w == 1 || w == 2 || w == 4 || w == 8) {
+                    const u8* a = bytes.data() + known[i->ops[0]->id];
+                    const u8* b = bytes.data() + known[i->ops[1]->id];
+                    for (u32 off = 0; off < size; off += w) {
+                        u8 fill = std::memcmp(a + off, b + off, w) == 0 ? 0xFF : 0x00;
+                        std::memset(out + off, fill, w);
+                    }
+                    ok = true;
+                }
+            } else if (target_has_vec128_int && i->op == Op::VOp && !i->ops.empty()) {""",
+)
+
+# 12. src/ir/pipeline.cpp: multi-round fold_vector_constants + simplify + branch threading
+#     both early and after promote_vector_buffers/LVN.
+patch(
+    "src/ir/pipeline.cpp",
+    """        if (GATED(any_inst(f, [](const Inst* i) { return is_ivec_ty(i->ty); }), fold_vector_constants(m, f)))
+            eliminate_dead_code(f);""",
+    """        for (int vc = 0; vc < 3 && GATED(any_inst(f, [](const Inst* i) { return is_ivec_ty(i->ty); }), fold_vector_constants(m, f)); ++vc) {
+            simplify(f);
+            eliminate_dead_code(f);
+            if (thread_constant_branches(f)) simplify_cfg(f);
+        }""",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    """        if (sroa(f, {.scalars = promote_vector_buffers(f)})) {
+            eliminate_dead_code(f);
+            local_value_numbering(m, f);
+        }""",
+    """        if (sroa(f, {.scalars = promote_vector_buffers(f)})) {
+            eliminate_dead_code(f);
+            local_value_numbering(m, f);
+        }
+        if (m.object_mode) {
+            for (int vc = 0; vc < 3 && GATED(any_inst(f, [](const Inst* i) { return is_ivec_ty(i->ty); }), fold_vector_constants(m, f)); ++vc) {
+                simplify(f);
+                eliminate_dead_code(f);
+                if (thread_constant_branches(f)) simplify_cfg(f);
+            }
+        }""",
+)
+
+# 13. src/ir/mem2reg.cpp: promote narrow I8/I16 allocas mixed with I32 values
+patch(
+    "src/ir/mem2reg.cpp",
+    """                if (!fine && punnable(i->mem, vt) && punnable(sl[s].mem, sl[s].val)) {
+                    fine = true;
+                    sl[s].punned |= pun_int(sl[s].mem) == pun_int(i->mem) ? 1 : 2;
+                }""",
+    """                if (!fine && punnable(i->mem, vt) && punnable(sl[s].mem, sl[s].val)) {
+                    fine = true;
+                    sl[s].punned |= pun_int(sl[s].mem) == pun_int(i->mem) ? 1 : 2;
+                } else if (!fine && (i->mem == Ty::I8 || i->mem == Ty::I16) && sl[s].mem == i->mem
+                           && (vt == Ty::I8 || vt == Ty::I16 || vt == Ty::I32)
+                           && (sl[s].val == Ty::I8 || sl[s].val == Ty::I16 || sl[s].val == Ty::I32)) {
+                    fine = true;
+                    sl[s].punned |= 4;
+                }""",
+)
+patch(
+    "src/ir/mem2reg.cpp",
+    """    for (usize k = 0; k < allocas.size(); ++k)
+        if (Slot& a = sl[k]; a.punned) a.val = a.mem = a.punned & 2 ? (a.wide8 ? Ty::I64 : Ty::I32) : pun_int(a.mem);
+    for (int pass = 0; pass < 2 && !narrow.empty(); ++pass)
+        for (Inst* i : narrow) {
+            i32 s = slot_of[i->ops[0]->id];
+            if (s < 0 || !sl[s].ok) continue;""",
+    """    for (usize k = 0; k < allocas.size(); ++k)
+        if (Slot& a = sl[k]; a.punned) {
+            if (a.punned & 4) a.val = Ty::I32;
+            else a.val = a.mem = a.punned & 2 ? (a.wide8 ? Ty::I64 : Ty::I32) : pun_int(a.mem);
+        }
+    for (int pass = 0; pass < 2 && !narrow.empty(); ++pass)
+        for (Inst* i : narrow) {
+            i32 s = slot_of[i->ops[0]->id];
+            if (s < 0 || !sl[s].ok || (sl[s].punned & 4)) continue;""",
+)
+patch(
+    "src/ir/mem2reg.cpp",
+    """                    Inst* v = cur[p];
+                    bool mixed = sl[slot_of[i->ops[0]->id]].punned & 2;
+                    if (mixed && ty_size(i->mem) < ty_size(v->ty)) v = convert(i, Op::Trunc, Ty::I32, v);
+                    if (i->ty != v->ty) {
+                        v = convert(i, Op::Bitcast, i->mem, v);
+                        if (i->mem == Ty::F32) v = convert(i, Op::FExt, Ty::F64, v);
+                    }""",
+    """                    Inst* v = cur[p];
+                    if (sl[slot_of[i->ops[0]->id]].punned & 4) {
+                        if (i->ty == Ty::I32 && i->mem_signed)
+                            v = convert(i, i->mem == Ty::I8 ? Op::SExt8 : Op::SExt16, Ty::I32, v);
+                        else if (i->ty != v->ty)
+                            v = convert(i, i->mem == Ty::I8 ? Op::ZExt8 : Op::ZExt16, i->ty, v);
+                    } else {
+                        bool mixed = sl[slot_of[i->ops[0]->id]].punned & 2;
+                        if (mixed && ty_size(i->mem) < ty_size(v->ty)) v = convert(i, Op::Trunc, Ty::I32, v);
+                        if (i->ty != v->ty) {
+                            v = convert(i, Op::Bitcast, i->mem, v);
+                            if (i->mem == Ty::F32) v = convert(i, Op::FExt, Ty::F64, v);
+                        }
+                    }""",
+)
+patch(
+    "src/ir/mem2reg.cpp",
+    """                    if (!i->lifetime && v->ty != st) {""",
+    """                    if (!i->lifetime && (sl[slot].punned & 4)) {
+                        v = convert(i, i->mem == Ty::I8 ? Op::ZExt8 : Op::ZExt16, Ty::I32, v);
+                    } else if (!i->lifetime && v->ty != st) {""",
+)
+
+# 14. src/ir/inline.cpp: modestly raise inline_limit under object_mode for medium Rust helpers
+patch(
+    "src/ir/inline.cpp",
+    "    constexpr u32 inline_limit = 60;\n",
+    "    const u32 inline_limit = m.object_mode ? 95u : 60u;\n",
+)
+patch(
+    "src/ir/inline.cpp",
+    "    constexpr u32 hinted_limit = 120;\n",
+    "    const u32 hinted_limit = m.object_mode ? 180u : 120u;\n",
+)
+
+patch(
+    "src/ir/pipeline.cpp",
+    "            if (full && lower_builtin_calls(m, f)) simplify(f);\n",
+    """            if (full && lower_builtin_calls(m, f)) {
+                if (expand_small_mem_copies(f)) {
+                    canonicalize_constants(f);
+                    sroa(f, {.vectors = false, .scalars = true, .small = true, .fields = true});
+                }
+                simplify(f);
+            }
+""",
+)
+
+# 15. Round 3: unconditional post-simplify_rounds lower_builtin_calls + expand_small_mem_copies + sroa
+#     so constant-length memcpy/memset/memmove exposed by inlining+SROA are lowered even when full==false.
+patch(
+    "src/ir/pipeline.cpp",
+    """        simplify_rounds(f, 4, false);
+        if (GATED(loops, fold_loop_bound_compares(f))) clean();""",
+    """        simplify_rounds(f, 4, false);
+        if (m.object_mode && lower_builtin_calls(m, f)) {
+            if (expand_small_mem_copies(f)) {
+                canonicalize_constants(f);
+                sroa(f, {.vectors = false, .scalars = true, .small = true, .fields = true});
+            }
+            simplify(f);
+            eliminate_dead_code(f);
+        }
+        if (GATED(loops, fold_loop_bound_compares(f))) clean();""",
+)
+
+# 17. Round 3: inductive nonnull propagation in fold_dominated_branches under null_facts.
+patch(
+    "src/ir/branches.cpp",
+    """    Vec<Frame> st;
+    st.push_back({f.blocks[0], 0, nullptr});""",
+    """    if (null_facts && f.next_id > 0) {
+        nonnull.assign(usize(f.next_id), 0);
+        auto mark_nn = [&](Inst* x) {
+            if (!x || x->id < 0 || usize(x->id) >= nonnull.size() || nonnull[usize(x->id)]) return false;
+            nonnull[usize(x->id)] = 1;
+            nonnull_list.push_back(x);
+            return true;
+        };
+        auto is_nn = [&](const Inst* x) {
+            return x && x->id >= 0 && usize(x->id) < nonnull.size() && nonnull[usize(x->id)] != 0;
+        };
+        auto unwraps_to = [&](const Inst* start, const Inst* target) {
+            const Inst* cur = start;
+            for (int step = 0; step < 4 && cur; ++step) {
+                if (cur == target) return true;
+                if (cur->op == Op::Copy && !cur->ops.empty()) cur = cur->ops[0];
+                else if (cur->op == Op::Add && cur->inbounds && cur->ops.size() == 2) {
+                    if (cur->ops[1]->is_const()) cur = cur->ops[0];
+                    else if (cur->ops[0]->is_const()) cur = cur->ops[1];
+                    else return false;
+                } else return false;
+            }
+            return cur == target;
+        };
+        for (Block* b : f.blocks)
+            for (Inst* i : b->insts)
+                if (i->op == Op::Alloca || i->op == Op::GlobalAddr || i->op == Op::StrAddr || refers(i))
+                    mark_nn(i);
+        for (int pass = 0; pass < 4; ++pass) {
+            bool more = false;
+            for (Block* b : f.blocks) {
+                for (Inst* i : b->insts) {
+                    if (i->ty != Ty::I64 || is_nn(i)) continue;
+                    if ((i->op == Op::Copy || i->op == Op::Bitcast) && !i->ops.empty() && is_nn(i->ops[0])) {
+                        more |= mark_nn(i);
+                    } else if (i->op == Op::Add && i->inbounds && i->ops.size() == 2
+                               && (is_nn(i->ops[0]) || is_nn(i->ops[1]))) {
+                        more |= mark_nn(i);
+                    } else if (i->op == Op::Select && i->ops.size() == 3
+                               && is_nn(i->ops[1]) && is_nn(i->ops[2])) {
+                        more |= mark_nn(i);
+                    } else if (i->op == Op::Phi && !i->ops.empty()) {
+                        bool any_nn = false, all_ok = true;
+                        for (const Inst* o : i->ops) {
+                            if (is_nn(o)) any_nn = true;
+                            else if (!unwraps_to(o, i)) { all_ok = false; break; }
+                        }
+                        if (any_nn && all_ok) more |= mark_nn(i);
+                    }
+                }
+            }
+            if (!more) break;
+        }
+    }
+    Vec<Frame> st;
+    st.push_back({f.blocks[0], 0, nullptr});""",
 )
 
 print("All FTLC object-mode backend patches applied cleanly!")

@@ -133,6 +133,7 @@ pub enum AtomicOp {
     Fence = 9,
     Pause = 10,
     Cas16 = 11,
+    StoreRelease = 12,
 }
 
 pub const RELOC_CALL_REL32: u8 = 0;
@@ -150,6 +151,7 @@ pub const TARGET_STRING: u8 = 3;
 #[derive(Debug)]
 pub struct FtlcFuncSym {
     pub name: *const c_char,
+    pub link_section: *const c_char,
     pub offset: u64,
     pub size: u64,
     pub span_offset: u64,
@@ -157,6 +159,7 @@ pub struct FtlcFuncSym {
     pub align: u32,
     pub fold_target: i32,
     pub exported: u8,
+    pub is_used: u8,
 }
 
 #[repr(C)]
@@ -173,6 +176,7 @@ pub struct FtlcGlobalReloc {
 #[derive(Debug)]
 pub struct FtlcGlobalSym {
     pub name: *const c_char,
+    pub link_section: *const c_char,
     pub data: *const u8,
     pub size: u32,
     pub align: u32,
@@ -181,6 +185,7 @@ pub struct FtlcGlobalSym {
     pub is_tls: u8,
     pub exported: u8,
     pub is_extern: u8,
+    pub is_used: u8,
     pub is_func_ref: u8,
     pub func_ref_name: *const c_char,
     pub func_ref_extern: u8,
@@ -243,6 +248,12 @@ pub struct FtlcApi {
         *mut FtlcMod, *const c_char, u8, *const u8, usize, c_int, c_int,
     ) -> *mut FtlcFn,
     pub func_set_inline_hint: unsafe extern "C" fn(*mut FtlcFn, c_int, c_int),
+    pub func_set_sret_size: unsafe extern "C" fn(*mut FtlcFn, u32),
+    pub func_set_param_attrs: unsafe extern "C" fn(*mut FtlcFn, i32, c_int, u32, c_int),
+    pub func_set_link_section: unsafe extern "C" fn(*mut FtlcMod, *mut FtlcFn, *const c_char, c_int),
+    pub global_set_link_section: unsafe extern "C" fn(*mut FtlcMod, i32, *const c_char, c_int),
+    pub block_set_cold: unsafe extern "C" fn(*mut FtlcBlock, c_int),
+    pub inst_set_flags: unsafe extern "C" fn(*mut FtlcInst, u8, c_int, c_int),
     pub func_add_block: unsafe extern "C" fn(*mut FtlcFn) -> *mut FtlcBlock,
     pub emit_const: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, i64) -> *mut FtlcInst,
     pub emit_fconst: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, c_double) -> *mut FtlcInst,
@@ -259,6 +270,7 @@ pub struct FtlcApi {
         *mut FtlcFn, *mut FtlcBlock, u8, u8, *mut FtlcInst, *mut FtlcInst,
     ) -> *mut FtlcInst,
     pub emit_unop: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, u8, *mut FtlcInst) -> *mut FtlcInst,
+    pub emit_fround: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, i32, *mut FtlcInst) -> *mut FtlcInst,
     pub emit_ovf: unsafe extern "C" fn(
         *mut FtlcFn, *mut FtlcBlock, u8, *mut FtlcInst, *mut FtlcInst,
     ) -> *mut FtlcInst,
@@ -357,6 +369,12 @@ impl FtlcApi {
                 mod_add_string: sym!(b"ftlc_mod_add_string\0"),
                 mod_add_func: sym!(b"ftlc_mod_add_func\0"),
                 func_set_inline_hint: sym!(b"ftlc_func_set_inline_hint\0"),
+                func_set_sret_size: sym!(b"ftlc_func_set_sret_size\0"),
+                func_set_param_attrs: sym!(b"ftlc_func_set_param_attrs\0"),
+                func_set_link_section: sym!(b"ftlc_func_set_link_section\0"),
+                global_set_link_section: sym!(b"ftlc_global_set_link_section\0"),
+                block_set_cold: sym!(b"ftlc_block_set_cold\0"),
+                inst_set_flags: sym!(b"ftlc_inst_set_flags\0"),
                 func_add_block: sym!(b"ftlc_func_add_block\0"),
                 emit_const: sym!(b"ftlc_emit_const\0"),
                 emit_fconst: sym!(b"ftlc_emit_fconst\0"),
@@ -369,6 +387,7 @@ impl FtlcApi {
                 emit_store: sym!(b"ftlc_emit_store\0"),
                 emit_binop: sym!(b"ftlc_emit_binop\0"),
                 emit_unop: sym!(b"ftlc_emit_unop\0"),
+                emit_fround: sym!(b"ftlc_emit_fround\0"),
                 emit_ovf: sym!(b"ftlc_emit_ovf\0"),
                 emit_select: sym!(b"ftlc_emit_select\0"),
                 emit_memcopy: sym!(b"ftlc_emit_memcopy\0"),
@@ -493,6 +512,26 @@ impl Module {
         unsafe { (self.api.global_add_reloc_func)(self.raw, glob, offset, target, addend) };
     }
 
+    pub fn func_set_sret_size(&mut self, f: *mut FtlcFn, sret_size: u32) {
+        unsafe { (self.api.func_set_sret_size)(f, sret_size) };
+    }
+
+    pub fn func_set_param_attrs(&mut self, f: *mut FtlcFn, param_idx: i32, is_restrict: bool, deref_bytes: u32, is_nonnull: bool) {
+        unsafe { (self.api.func_set_param_attrs)(f, param_idx, is_restrict as c_int, deref_bytes, is_nonnull as c_int) };
+    }
+
+    pub fn func_set_link_section(&mut self, f: *mut FtlcFn, section: Option<&str>, is_used: bool) {
+        let c_sec = section.map(|s| CString::new(s).unwrap());
+        let ptr = c_sec.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        unsafe { (self.api.func_set_link_section)(self.raw, f, ptr, is_used as c_int) };
+    }
+
+    pub fn global_set_link_section(&mut self, glob_idx: i32, section: Option<&str>, is_used: bool) {
+        let c_sec = section.map(|s| CString::new(s).unwrap());
+        let ptr = c_sec.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        unsafe { (self.api.global_set_link_section)(self.raw, glob_idx, ptr, is_used as c_int) };
+    }
+
     pub fn add_string(&mut self, bytes: &[u8]) -> i32 {
         unsafe { (self.api.mod_add_string)(self.raw, bytes.as_ptr(), bytes.len()) }
     }
@@ -506,6 +545,28 @@ impl Module {
         is_extern: bool,
     ) -> *mut FtlcFn {
         self.add_func_ex(name, ret_ty, params, if exported { 1 } else { 0 }, is_extern)
+    }
+
+    pub fn add_func_extern(
+        &mut self,
+        name: &str,
+        ret_ty: Ty,
+        params: &[Ty],
+        variadic: bool,
+    ) -> *mut FtlcFn {
+        let c_name = CString::new(name).unwrap();
+        let ptys: Vec<u8> = params.iter().map(|t| *t as u8).collect();
+        unsafe {
+            (self.api.mod_add_func)(
+                self.raw,
+                c_name.as_ptr(),
+                ret_ty as u8,
+                ptys.as_ptr(),
+                ptys.len(),
+                0,
+                if variadic { 2 } else { 1 },
+            )
+        }
     }
 
     pub fn add_func_ex(

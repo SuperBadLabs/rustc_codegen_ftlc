@@ -32,7 +32,12 @@ for ex in cargo_shootout flagship_wasmi flagship_async flagship_simd_codecs flag
 done
 
 echo "============================================================"
-echo "4. cargo-ftlc CLI wrapper verification"
+echo "4. #[used], #[link_section], cdylib & proc-macro verification"
+echo "============================================================"
+bash tests/link_section_cdylib_test.sh
+
+echo "============================================================"
+echo "5. cargo-ftlc CLI wrapper verification"
 echo "============================================================"
 "$ROOT/target/release/cargo-ftlc" --version
 "$ROOT/target/release/cargo-ftlc" run --release \

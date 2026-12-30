@@ -1,7 +1,7 @@
 use ftlc_sys::Ty as FtlcTy;
 use rustc_abi::{BackendRepr, Primitive, Reg, RegKind, Scalar, Signedness, Size, TargetDataLayout};
 use rustc_middle::ty::layout::TyAndLayout;
-use rustc_target::callconv::{CastTarget, FnAbi, PassMode};
+use rustc_target::callconv::{ArgAttribute, CastTarget, FnAbi, PassMode};
 
 pub fn scalar_is_i128(s: Scalar) -> bool {
     matches!(s.primitive(), Primitive::Int(int, _) if int.size().bytes() == 16)
@@ -80,13 +80,22 @@ pub enum ArgAbiKind {
     Indirect { size: u64, align: u32 },
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParamAliasAttr {
+    pub noalias: bool,
+    pub nonnull: bool,
+    pub deref_bytes: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LoweredFnAbi {
     pub ret: RetAbi,
     pub ret_ftlc_ty: FtlcTy,
     pub has_sret: bool,
+    pub sret_size: u32,
     pub args: Vec<ArgAbiKind>,
     pub ftlc_params: Vec<FtlcTy>,
+    pub param_attrs: Vec<ParamAliasAttr>,
 }
 
 fn reg_to_ftlc_ty(r: Reg) -> FtlcTy {
@@ -145,6 +154,16 @@ fn cast_target_regs(dl: &TargetDataLayout, cast: &CastTarget) -> Vec<FtlcTy> {
 
 pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> LoweredFnAbi {
     let mut ftlc_params = Vec::new();
+    let mut param_attrs = Vec::new();
+    let mut sret_size = 0u32;
+    let push_sret = |ftlc_params: &mut Vec<FtlcTy>, param_attrs: &mut Vec<ParamAliasAttr>, sz: u32| {
+        ftlc_params.push(FtlcTy::I64);
+        param_attrs.push(ParamAliasAttr {
+            noalias: true,
+            nonnull: true,
+            deref_bytes: sz,
+        });
+    };
     let (ret, ret_ftlc_ty, has_sret) = match &fn_abi.ret.mode {
         PassMode::Ignore => (RetAbi::Void, FtlcTy::None, false),
         PassMode::Direct(_) => match fn_abi.ret.layout.backend_repr {
@@ -159,7 +178,8 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
                 if let Some(t) = simd_ftlc_ty(fn_abi.ret.layout.size) {
                     (RetAbi::Direct(t), t, false)
                 } else {
-                    ftlc_params.push(FtlcTy::I64);
+                    sret_size = fn_abi.ret.layout.size.bytes().min(u32::MAX as u64) as u32;
+                    push_sret(&mut ftlc_params, &mut param_attrs, sret_size);
                     (RetAbi::Indirect, FtlcTy::None, true)
                 }
             }
@@ -183,14 +203,32 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
                 [t] => (RetAbi::Direct(*t), *t, false),
                 [ta, tb] => (RetAbi::Pair(*ta, *tb), *ta, false),
                 _ => {
-                    ftlc_params.push(FtlcTy::I64);
+                    sret_size = fn_abi.ret.layout.size.bytes().min(u32::MAX as u64) as u32;
+                    push_sret(&mut ftlc_params, &mut param_attrs, sret_size);
                     (RetAbi::Indirect, FtlcTy::None, true)
                 }
             }
         }
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
-            ftlc_params.push(FtlcTy::I64);
+            sret_size = fn_abi.ret.layout.size.bytes().min(u32::MAX as u64) as u32;
+            push_sret(&mut ftlc_params, &mut param_attrs, sret_size);
             (RetAbi::Indirect, FtlcTy::None, true)
+        }
+    };
+
+    let attr_for_ptr = |attrs: &rustc_target::callconv::ArgAttributes, ty: FtlcTy| -> ParamAliasAttr {
+        if ty != FtlcTy::I64 {
+            return ParamAliasAttr::default();
+        }
+        let non_null = attrs.regular.contains(ArgAttribute::NonNull);
+        ParamAliasAttr {
+            noalias: attrs.regular.contains(ArgAttribute::NoAlias),
+            nonnull: non_null,
+            deref_bytes: if non_null {
+                attrs.pointee_size.bytes().min(u32::MAX as u64) as u32
+            } else {
+                0
+            },
         }
     };
 
@@ -198,23 +236,33 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
     for arg in &fn_abi.args {
         match &arg.mode {
             PassMode::Ignore => args.push(ArgAbiKind::Ignore),
-            PassMode::Direct(_) => match arg.layout.backend_repr {
+            PassMode::Direct(attrs) => match arg.layout.backend_repr {
                 BackendRepr::Scalar(s) if scalar_is_i128(s) => {
                     ftlc_params.push(FtlcTy::I64);
                     ftlc_params.push(FtlcTy::I64);
+                    param_attrs.push(ParamAliasAttr::default());
+                    param_attrs.push(ParamAliasAttr::default());
                     args.push(ArgAbiKind::Pair(FtlcTy::I64, FtlcTy::I64));
                 }
                 BackendRepr::Scalar(s) => {
                     let t = scalar_to_ftlc_ty(s);
+                    let is_ptr = matches!(s.primitive(), rustc_abi::Primitive::Pointer(_));
                     ftlc_params.push(t);
+                    param_attrs.push(if is_ptr { attr_for_ptr(attrs, t) } else { ParamAliasAttr::default() });
                     args.push(ArgAbiKind::Direct(t));
                 }
                 BackendRepr::SimdVector { .. } => {
                     if let Some(t) = simd_ftlc_ty(arg.layout.size) {
                         ftlc_params.push(t);
+                        param_attrs.push(ParamAliasAttr::default());
                         args.push(ArgAbiKind::Direct(t));
                     } else {
                         ftlc_params.push(FtlcTy::I64);
+                        param_attrs.push(ParamAliasAttr {
+                            noalias: attrs.regular.contains(ArgAttribute::NoAlias),
+                            nonnull: attrs.regular.contains(ArgAttribute::NonNull) || arg.layout.size.bytes() > 0,
+                            deref_bytes: arg.layout.size.bytes().min(u32::MAX as u64) as u32,
+                        });
                         args.push(ArgAbiKind::Indirect {
                             size: arg.layout.size.bytes(),
                             align: arg.layout.align.bytes().max(1) as u32,
@@ -224,16 +272,24 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
                 _ => {
                     let t = int_ty_for_size(arg.layout.size);
                     ftlc_params.push(t);
+                    param_attrs.push(ParamAliasAttr::default());
                     args.push(ArgAbiKind::Direct(t));
                 }
             },
-            PassMode::Pair(_, _) => {
-                let (ta, tb) = match arg.layout.backend_repr {
-                    BackendRepr::ScalarPair { a, b, .. } => (scalar_to_ftlc_ty(a), scalar_to_ftlc_ty(b)),
-                    _ => (FtlcTy::I64, FtlcTy::I64),
+            PassMode::Pair(a_attrs, b_attrs) => {
+                let (ta, tb, a_ptr, b_ptr) = match arg.layout.backend_repr {
+                    BackendRepr::ScalarPair { a, b, .. } => (
+                        scalar_to_ftlc_ty(a),
+                        scalar_to_ftlc_ty(b),
+                        matches!(a.primitive(), rustc_abi::Primitive::Pointer(_)),
+                        matches!(b.primitive(), rustc_abi::Primitive::Pointer(_)),
+                    ),
+                    _ => (FtlcTy::I64, FtlcTy::I64, false, false),
                 };
                 ftlc_params.push(ta);
                 ftlc_params.push(tb);
+                param_attrs.push(if a_ptr { attr_for_ptr(a_attrs, ta) } else { ParamAliasAttr::default() });
+                param_attrs.push(if b_ptr { attr_for_ptr(b_attrs, tb) } else { ParamAliasAttr::default() });
                 args.push(ArgAbiKind::Pair(ta, tb));
             }
             PassMode::Cast { cast, .. } => {
@@ -242,15 +298,23 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
                     [] => args.push(ArgAbiKind::Ignore),
                     [t] => {
                         ftlc_params.push(*t);
+                        param_attrs.push(ParamAliasAttr::default());
                         args.push(ArgAbiKind::Direct(*t));
                     }
                     [ta, tb] => {
                         ftlc_params.push(*ta);
                         ftlc_params.push(*tb);
+                        param_attrs.push(ParamAliasAttr::default());
+                        param_attrs.push(ParamAliasAttr::default());
                         args.push(ArgAbiKind::Pair(*ta, *tb));
                     }
                     _ => {
                         ftlc_params.push(FtlcTy::I64);
+                        param_attrs.push(ParamAliasAttr {
+                            noalias: false,
+                            nonnull: arg.layout.size.bytes() > 0,
+                            deref_bytes: arg.layout.size.bytes().min(u32::MAX as u64) as u32,
+                        });
                         args.push(ArgAbiKind::Indirect {
                             size: arg.layout.size.bytes(),
                             align: arg.layout.align.bytes().max(1) as u32,
@@ -258,8 +322,21 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
                     }
                 }
             }
-            PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
+            PassMode::Indirect { attrs, .. } => {
                 ftlc_params.push(FtlcTy::I64);
+                param_attrs.push(ParamAliasAttr {
+                    noalias: attrs.regular.contains(ArgAttribute::NoAlias),
+                    nonnull: attrs.regular.contains(ArgAttribute::NonNull) || arg.layout.size.bytes() > 0,
+                    deref_bytes: arg.layout.size.bytes().min(u32::MAX as u64) as u32,
+                });
+                args.push(ArgAbiKind::Indirect {
+                    size: arg.layout.size.bytes(),
+                    align: arg.layout.align.bytes() as u32,
+                });
+            }
+            PassMode::IndirectUnsized { .. } => {
+                ftlc_params.push(FtlcTy::I64);
+                param_attrs.push(ParamAliasAttr::default());
                 args.push(ArgAbiKind::Indirect {
                     size: arg.layout.size.bytes(),
                     align: arg.layout.align.bytes() as u32,
@@ -268,12 +345,15 @@ pub fn lower_fn_abi<'tcx, T>(dl: &TargetDataLayout, fn_abi: &FnAbi<'tcx, T>) -> 
         }
     }
 
+    debug_assert_eq!(param_attrs.len(), ftlc_params.len());
     LoweredFnAbi {
         ret,
         ret_ftlc_ty,
         has_sret,
+        sret_size,
         args,
         ftlc_params,
+        param_attrs,
     }
 }
 

@@ -112,6 +112,7 @@ enum FtlcAtomicOp {
     FTLC_ATOMIC_FENCE = 9,
     FTLC_ATOMIC_PAUSE = 10,
     FTLC_ATOMIC_CAS16 = 11,
+    FTLC_ATOMIC_STORE_RELEASE = 12,
 };
 
 /* Extracted object-file records consumed by Rust `object` crate */
@@ -132,6 +133,7 @@ enum FtlcTargetKind {
 
 typedef struct FtlcFuncSym {
     const char* name;
+    const char* link_section;
     uint64_t offset;       /* entry point offset in res->code (f->text_pos) */
     uint64_t size;         /* span byte length (0 if folded twin) */
     uint64_t span_offset;  /* start of function byte slice in res->code */
@@ -139,6 +141,7 @@ typedef struct FtlcFuncSym {
     uint32_t align;        /* required section alignment (>= 16) */
     int32_t fold_target;   /* -1 if own span; else index into funcs[] of canonical twin */
     uint8_t exported;      /* 0=internal, 1=global, 2=weak */
+    uint8_t is_used;       /* 1 if #[used] / SHF_GNU_RETAIN */
 } FtlcFuncSym;
 
 typedef struct FtlcGlobalReloc {
@@ -151,6 +154,7 @@ typedef struct FtlcGlobalReloc {
 
 typedef struct FtlcGlobalSym {
     const char* name;
+    const char* link_section;
     const uint8_t* data;
     uint32_t size;
     uint32_t align;
@@ -159,6 +163,7 @@ typedef struct FtlcGlobalSym {
     uint8_t is_tls;
     uint8_t exported;
     uint8_t is_extern;
+    uint8_t is_used;
     uint8_t is_func_ref; /* pseudo-global holding address of a Function */
     const char* func_ref_name;
     uint8_t func_ref_extern;
@@ -226,6 +231,12 @@ FtlcFn* ftlc_mod_add_func(
     int exported, int is_extern
 );
 void ftlc_func_set_inline_hint(FtlcFn* f, int always_inline, int no_inline);
+void ftlc_func_set_sret_size(FtlcFn* f, uint32_t sret_size);
+void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, uint32_t deref_bytes, int is_nonnull);
+void ftlc_func_set_link_section(FtlcMod* m, FtlcFn* f, const char* section, int is_used);
+void ftlc_global_set_link_section(FtlcMod* m, int32_t glob_idx, const char* section, int is_used);
+void ftlc_block_set_cold(FtlcBlock* b, int hard_cold);
+void ftlc_inst_set_flags(FtlcInst* i, uint8_t tbaa, int nsw, int inbounds);
 FtlcBlock* ftlc_func_add_block(FtlcFn* f);
 
 /* SSA instructions */
@@ -240,6 +251,7 @@ FtlcInst* ftlc_emit_load(FtlcFn* f, FtlcBlock* b, uint8_t ty, uint8_t mem_ty, in
 void ftlc_emit_store(FtlcFn* f, FtlcBlock* b, uint8_t mem_ty, FtlcInst* ptr, FtlcInst* val, uint32_t align);
 FtlcInst* ftlc_emit_binop(FtlcFn* f, FtlcBlock* b, uint8_t binop, uint8_t ty, FtlcInst* lhs, FtlcInst* rhs);
 FtlcInst* ftlc_emit_unop(FtlcFn* f, FtlcBlock* b, uint8_t unop, uint8_t ty, FtlcInst* x);
+FtlcInst* ftlc_emit_fround(FtlcFn* f, FtlcBlock* b, uint8_t ty, int32_t mode, FtlcInst* x);
 FtlcInst* ftlc_emit_ovf(FtlcFn* f, FtlcBlock* b, uint8_t ovf_kind, FtlcInst* lhs, FtlcInst* rhs);
 FtlcInst* ftlc_emit_select(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* cond, FtlcInst* tval, FtlcInst* fval);
 void ftlc_emit_memcopy(FtlcFn* f, FtlcBlock* b, FtlcInst* dst, FtlcInst* src, int64_t nbytes, uint32_t align);

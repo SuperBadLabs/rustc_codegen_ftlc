@@ -26,6 +26,13 @@ impl<'tcx> CodegenCx<'tcx> {
         let alloc = self.tcx.eval_static_initializer(def_id).expect("eval_static_initializer failed");
         let is_ro = !self.tcx.is_mutable_static(def_id)
             && matches!(alloc.inner().mutability, rustc_ast::Mutability::Not);
+        let cfa = self.tcx.codegen_fn_attrs(def_id);
+        let link_section = cfa.link_section.map(|s| s.as_str().to_string());
+        let is_used = cfa.flags.intersects(
+            rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::USED_COMPILER
+                | rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::USED_LINKER,
+        );
+        let exported = exported || is_used;
         let idx = if is_tls {
             let a = alloc.inner();
             let raw = a.inspect_with_uninit_and_ptr_outside_interpreter(0..a.len());
@@ -42,6 +49,9 @@ impl<'tcx> CodegenCx<'tcx> {
         } else {
             self.define_allocation(Some(&sym), alloc.inner(), is_ro, exported, Some(def_id))
         };
+        if link_section.is_some() || is_used {
+            self.ftlc.global_set_link_section(idx, link_section.as_deref(), is_used);
+        }
         self.static_globals.insert(def_id, idx);
         idx
     }

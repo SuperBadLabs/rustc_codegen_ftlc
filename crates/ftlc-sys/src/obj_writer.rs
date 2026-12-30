@@ -1,7 +1,7 @@
 use crate::*;
 use object::elf;
 use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
-use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolKind, SymbolScope};
+use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
@@ -38,11 +38,25 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
     };
     let mut func_syms: Vec<SymbolId> = Vec::with_capacity(funcs.len());
     let mut func_sec: Vec<Option<(SectionId, u64)>> = vec![None; funcs.len()];
-    let mut span_table: Vec<(u64, u64, SectionId)> = Vec::with_capacity(funcs.len());
+    let mut span_table: Vec<(u64, u64, SectionId, u64)> = Vec::with_capacity(funcs.len());
     let mut defined_sym_by_name: HashMap<String, SymbolId> = HashMap::new();
     let mut placeholder_syms: Vec<Option<SymbolId>> = vec![None; funcs.len()];
+    let mut custom_secs: HashMap<(String, SectionKind), SectionId> = HashMap::new();
+    let mut retain_secs: HashMap<SectionId, SectionKind> = HashMap::new();
 
-    // Pass 1: emit one .text.<name> section per canonical (non-folded) function span
+    let mut get_or_add_custom_sec =
+        |obj: &mut Object, retain: &mut HashMap<SectionId, SectionKind>, name: &str, kind: SectionKind, is_used: bool| -> SectionId {
+        let key = (name.to_string(), kind);
+        let sec = *custom_secs.entry(key).or_insert_with(|| {
+            obj.add_section(vec![], name.as_bytes().to_vec(), kind)
+        });
+        if is_used {
+            retain.insert(sec, kind);
+        }
+        sec
+    };
+
+    // Pass 1: emit one .text.<name> (or custom #[link_section]) section per canonical function span
     for (i, f) in funcs.iter().enumerate() {
         let raw_name = unsafe { cstr_to_str(f.name) };
         let name = if raw_name.is_empty() {
@@ -54,12 +68,21 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
             continue;
         }
         let scope = if f.exported != 0 {
-            SymbolScope::Linkage
+            SymbolScope::Dynamic
         } else {
             SymbolScope::Compilation
         };
-        let sec_name = format!(".text.{name}");
-        let sec = obj.add_section(vec![], sec_name.into_bytes(), object::SectionKind::Text);
+        let custom_sec_name = unsafe { cstr_to_str(f.link_section) };
+        let sec = if !custom_sec_name.is_empty() {
+            get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::Text, f.is_used != 0)
+        } else {
+            let sec_name = format!(".text.{name}");
+            let s = obj.add_section(vec![], sec_name.into_bytes(), SectionKind::Text);
+            if f.is_used != 0 {
+                retain_secs.insert(s, SectionKind::Text);
+            }
+            s
+        };
         let start = f.span_offset as usize;
         let end = start.saturating_add(f.size as usize);
         if end > code_slice.len() {
@@ -89,7 +112,7 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         placeholder_syms[i] = Some(sym);
         func_sec[i] = Some((sec, entry_val));
         if end > start {
-            span_table.push((f.span_offset, f.span_offset + f.size, sec));
+            span_table.push((f.span_offset, f.span_offset + f.size, sec, sec_off));
         }
         defined_sym_by_name.insert(name, sym);
     }
@@ -117,7 +140,7 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
             .ok_or_else(|| format!("folded function {name} targets missing canonical idx {canon}"))?;
         let canon_f = &funcs[canon];
         let scope = if f.exported != 0 {
-            SymbolScope::Linkage
+            SymbolScope::Dynamic
         } else {
             SymbolScope::Compilation
         };
@@ -139,7 +162,7 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
     for s in placeholder_syms {
         func_syms.push(s.expect("every func must have a symbol"));
     }
-    span_table.sort_unstable_by_key(|&(start, _, _)| start);
+    span_table.sort_unstable_by_key(|&(start, _, _, _)| start);
 
     // Helper for undefined external symbols (deduplicated by name)
     let mut extern_syms: HashMap<String, SymbolId> = HashMap::new();
@@ -216,7 +239,7 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         }
 
         let scope = if g.exported != 0 {
-            SymbolScope::Linkage
+            SymbolScope::Dynamic
         } else {
             SymbolScope::Compilation
         };
@@ -228,11 +251,22 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
             format!(".Lglob_{i}_{raw_name}")
         };
 
+        let custom_sec_name = unsafe { cstr_to_str(g.link_section) };
         let (sec, off) = if g.is_tls != 0 {
             if g.is_zero != 0 && g.n_relocs == 0 {
-                let off = obj.append_section_bss(tbss_sec, (g.size as u64).max(1), align);
-                (tbss_sec, off)
+                let s = if !custom_sec_name.is_empty() {
+                    get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::UninitializedTls, g.is_used != 0)
+                } else {
+                    tbss_sec
+                };
+                let off = obj.append_section_bss(s, (g.size as u64).max(1), align);
+                (s, off)
             } else {
+                let s = if !custom_sec_name.is_empty() {
+                    get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::Tls, g.is_used != 0)
+                } else {
+                    tdata_sec
+                };
                 let owned_zeros;
                 let bytes: &[u8] = if !g.data.is_null() && g.size > 0 {
                     unsafe { std::slice::from_raw_parts(g.data, g.size as usize) }
@@ -240,14 +274,34 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
                     owned_zeros = vec![0u8; (g.size as usize).max(1)];
                     &owned_zeros
                 };
-                let off = obj.append_section_data(tdata_sec, bytes, align);
-                (tdata_sec, off)
+                let off = obj.append_section_data(s, bytes, align);
+                (s, off)
             }
         } else if g.is_zero != 0 && g.n_relocs == 0 {
-            let off = obj.append_section_bss(bss_sec, (g.size as u64).max(1), align);
-            (bss_sec, off)
+            let s = if !custom_sec_name.is_empty() {
+                get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::UninitializedData, g.is_used != 0)
+            } else {
+                bss_sec
+            };
+            let off = obj.append_section_bss(s, (g.size as u64).max(1), align);
+            (s, off)
         } else {
-            let sec = if g.is_ro != 0 {
+            let sec = if !custom_sec_name.is_empty() {
+                let kind = if g.is_ro != 0 {
+                    if g.n_relocs > 0 { SectionKind::ReadOnlyDataWithRel } else { SectionKind::ReadOnlyData }
+                } else {
+                    SectionKind::Data
+                };
+                get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, kind, g.is_used != 0)
+            } else if g.is_used != 0 {
+                let kind = if g.is_ro != 0 {
+                    if g.n_relocs > 0 { SectionKind::ReadOnlyDataWithRel } else { SectionKind::ReadOnlyData }
+                } else {
+                    SectionKind::Data
+                };
+                let sname = format!(".data.used.{sym_name}");
+                get_or_add_custom_sec(&mut obj, &mut retain_secs, &sname, kind, true)
+            } else if g.is_ro != 0 {
                 if g.n_relocs > 0 { relro_sec } else { rodata_sec }
             } else {
                 data_sec
@@ -340,8 +394,8 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
             k => return Err(format!("unknown code reloc kind {k}")),
         };
         let cr_off = cr.offset as u64;
-        let idx = span_table.partition_point(|&(start, _, _)| start <= cr_off);
-        let (span_start, span_end, fn_sec) = if idx > 0 {
+        let idx = span_table.partition_point(|&(start, _, _, _)| start <= cr_off);
+        let (span_start, span_end, fn_sec, fn_sec_off) = if idx > 0 {
             span_table[idx - 1]
         } else {
             return Err(format!("code reloc at offset {cr_off} precedes all function spans"));
@@ -354,13 +408,28 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         obj.add_relocation(
             fn_sec,
             Relocation {
-                offset: cr_off - span_start,
+                offset: fn_sec_off + (cr_off - span_start),
                 symbol: target_sym,
                 addend,
                 flags: RelocationFlags::Elf { r_type },
             },
         )
         .map_err(|e| format!("add text reloc failed: {e}"))?;
+    }
+
+    // Apply SHF_GNU_RETAIN on any section holding #[used] items so --gc-sections preserves them
+    for (sec_id, kind) in retain_secs {
+        let sec = obj.section_mut(sec_id);
+        let base_flags = match kind {
+            SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
+            SectionKind::ReadOnlyData => elf::SHF_ALLOC,
+            SectionKind::ReadOnlyDataWithRel => elf::SHF_ALLOC | elf::SHF_WRITE,
+            SectionKind::Tls | SectionKind::UninitializedTls => elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS,
+            _ => elf::SHF_ALLOC | elf::SHF_WRITE,
+        };
+        sec.flags = SectionFlags::Elf {
+            sh_flags: u64::from(base_flags | elf::SHF_GNU_RETAIN),
+        };
     }
 
     obj.write().map_err(|e| format!("ELF object write failed: {e}"))
