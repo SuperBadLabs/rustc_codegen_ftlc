@@ -1,6 +1,9 @@
 #![allow(non_camel_case_types)]
 
+pub mod dwarf_eh;
 pub mod obj_writer;
+
+pub use dwarf_eh::DebugInfoMeta;
 
 use libloading::Library;
 use std::ffi::{c_char, c_double, c_int, c_void, CString};
@@ -148,6 +151,38 @@ pub const TARGET_GLOBAL: u8 = 2;
 pub const TARGET_STRING: u8 = 3;
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FtlcLineEntry {
+    pub offset: u32,
+    pub loc_id: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FtlcCfiRow {
+    pub at: u32,
+    pub cfa_off: i32,
+    pub cfa_reg: u8,
+    pub saved: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FtlcCfiSave {
+    pub dwarf_reg: u8,
+    pub cfa_off: i16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct FtlcEhSite {
+    pub call_start: u32,
+    pub call_end: u32,
+    pub lp_offset: u32,
+    pub kind: u8,
+}
+
+#[repr(C)]
 #[derive(Debug)]
 pub struct FtlcFuncSym {
     pub name: *const c_char,
@@ -160,6 +195,16 @@ pub struct FtlcFuncSym {
     pub fold_target: i32,
     pub exported: u8,
     pub is_used: u8,
+    pub has_cfi: u8,
+    pub decl_loc: u32,
+    pub lines_start: u32,
+    pub n_lines: u32,
+    pub cfi_start: u32,
+    pub n_cfi: u32,
+    pub saves_start: u32,
+    pub n_saves: u32,
+    pub eh_start: u32,
+    pub n_eh: u32,
 }
 
 #[repr(C)]
@@ -225,6 +270,15 @@ pub struct FtlcObjResult {
     pub n_strings: usize,
     pub relocs: *const FtlcCodeReloc,
     pub n_relocs: usize,
+    pub line_entries: *const FtlcLineEntry,
+    pub n_line_entries: usize,
+    pub cfi_rows: *const FtlcCfiRow,
+    pub n_cfi_rows: usize,
+    pub cfi_saves: *const FtlcCfiSave,
+    pub n_cfi_saves: usize,
+    pub eh_sites: *const FtlcEhSite,
+    pub n_eh_sites: usize,
+    pub personality_sym: *const c_char,
     pub internal_handle: *mut c_void,
 }
 
@@ -233,6 +287,7 @@ pub struct FtlcApi {
     pub mod_new: unsafe extern "C" fn() -> *mut FtlcMod,
     pub mod_free: unsafe extern "C" fn(*mut FtlcMod),
     pub mod_set_isa: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int, c_int),
+    pub mod_set_debug_options: unsafe extern "C" fn(*mut FtlcMod, c_int, c_int, *const c_char),
     pub mod_dump_ir: unsafe extern "C" fn(*mut FtlcMod),
     pub mod_add_global: unsafe extern "C" fn(
         *mut FtlcMod, *const c_char, *const u8, u32, u32, c_int, c_int, c_int, c_int,
@@ -253,6 +308,12 @@ pub struct FtlcApi {
     pub func_set_link_section: unsafe extern "C" fn(*mut FtlcMod, *mut FtlcFn, *const c_char, c_int),
     pub global_set_link_section: unsafe extern "C" fn(*mut FtlcMod, i32, *const c_char, c_int),
     pub block_set_cold: unsafe extern "C" fn(*mut FtlcBlock, c_int),
+    pub block_set_handler: unsafe extern "C" fn(*mut FtlcBlock),
+    pub func_set_decl_loc: unsafe extern "C" fn(*mut FtlcFn, u32),
+    pub func_set_cur_loc: unsafe extern "C" fn(*mut FtlcFn, u32),
+    pub func_add_eh_edge: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcInst, *mut FtlcBlock, u8),
+    pub emit_eh_edge_check: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock) -> *mut FtlcInst,
+    pub emit_eh_exc_ptr: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock) -> *mut FtlcInst,
     pub inst_set_flags: unsafe extern "C" fn(*mut FtlcInst, u8, c_int, c_int),
     pub func_add_block: unsafe extern "C" fn(*mut FtlcFn) -> *mut FtlcBlock,
     pub emit_const: unsafe extern "C" fn(*mut FtlcFn, *mut FtlcBlock, u8, i64) -> *mut FtlcInst,
@@ -366,6 +427,7 @@ impl FtlcApi {
                 mod_new: sym!(b"ftlc_mod_new\0"),
                 mod_free: sym!(b"ftlc_mod_free\0"),
                 mod_set_isa: sym!(b"ftlc_mod_set_isa\0"),
+                mod_set_debug_options: sym!(b"ftlc_mod_set_debug_options\0"),
                 mod_dump_ir: sym!(b"ftlc_mod_dump_ir\0"),
                 mod_add_global: sym!(b"ftlc_mod_add_global\0"),
                 mod_add_tls_global: sym!(b"ftlc_mod_add_tls_global\0"),
@@ -380,6 +442,12 @@ impl FtlcApi {
                 func_set_link_section: sym!(b"ftlc_func_set_link_section\0"),
                 global_set_link_section: sym!(b"ftlc_global_set_link_section\0"),
                 block_set_cold: sym!(b"ftlc_block_set_cold\0"),
+                block_set_handler: sym!(b"ftlc_block_set_handler\0"),
+                func_set_decl_loc: sym!(b"ftlc_func_set_decl_loc\0"),
+                func_set_cur_loc: sym!(b"ftlc_func_set_cur_loc\0"),
+                func_add_eh_edge: sym!(b"ftlc_func_add_eh_edge\0"),
+                emit_eh_edge_check: sym!(b"ftlc_emit_eh_edge_check\0"),
+                emit_eh_exc_ptr: sym!(b"ftlc_emit_eh_exc_ptr\0"),
                 inst_set_flags: sym!(b"ftlc_inst_set_flags\0"),
                 func_add_block: sym!(b"ftlc_func_add_block\0"),
                 emit_const: sym!(b"ftlc_emit_const\0"),
@@ -450,6 +518,19 @@ impl Module {
 
     pub fn set_isa(&mut self, avx2: bool, fma: bool, popcnt: bool) {
         unsafe { (self.api.mod_set_isa)(self.raw, avx2 as c_int, fma as c_int, popcnt as c_int) };
+    }
+
+    pub fn set_debug_options(&mut self, emit_debug_lines: bool, emit_unwind_tables: bool, personality_sym: Option<&str>) {
+        let c_pers = personality_sym.map(|s| CString::new(s).unwrap());
+        let ptr = c_pers.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        unsafe {
+            (self.api.mod_set_debug_options)(
+                self.raw,
+                emit_debug_lines as c_int,
+                emit_unwind_tables as c_int,
+                ptr,
+            )
+        };
     }
 
     pub fn dump_ir(&self) {
@@ -602,14 +683,14 @@ impl Module {
         }
     }
 
-    pub fn compile_to_elf_object(&mut self, opt_level: i32) -> Result<Vec<u8>, String> {
+    pub fn compile_to_elf_object(&mut self, opt_level: i32, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
         let mut res = std::mem::MaybeUninit::<FtlcObjResult>::zeroed();
         let rc = unsafe { (self.api.mod_compile)(self.raw, opt_level, res.as_mut_ptr()) };
         if rc != 0 {
             return Err(format!("ftlc_mod_compile returned {rc}"));
         }
         let mut res = unsafe { res.assume_init() };
-        let bytes = obj_writer::write_elf_object(&res);
+        let bytes = obj_writer::write_elf_object(&res, debug_meta);
         unsafe { (self.api.obj_result_free)(&mut res) };
         bytes
     }
@@ -684,7 +765,7 @@ impl ForkedCguJob {
         }
     }
 
-    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub fn finish(mut self, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
         use std::io::{Read, Seek, SeekFrom};
         let status = match self.reaped_status {
             Some(s) => s,
@@ -710,7 +791,7 @@ impl ForkedCguJob {
             self.file
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("read failed: {e}"))?;
-            deserialize_and_write_elf(&buf)
+            deserialize_and_write_elf(&buf, debug_meta)
         })();
         drop(self.file);
         let _ = std::fs::remove_file(&self.tmp_path);
@@ -719,7 +800,7 @@ impl ForkedCguJob {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
+fn deserialize_and_write_elf(buf: &[u8], debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
     let mut pos = 0usize;
     let need = |p: &mut usize, n: usize| -> Result<&[u8], String> {
         let end = p.checked_add(n).ok_or("stream overflow")?;
@@ -764,7 +845,7 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
     };
 
     let magic = read_u32(&mut pos)?;
-    if magic != 0x46544C31u32 {
+    if magic != 0x46544C32u32 {
         return Err(format!("bad FTLC worker stream magic: {magic:#x}"));
     }
     let code_align = read_u32(&mut pos)?;
@@ -773,9 +854,14 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
     let n_globals = read_u64(&mut pos)? as usize;
     let n_strings = read_u64(&mut pos)? as usize;
     let n_relocs = read_u64(&mut pos)? as usize;
+    let n_line_entries = read_u64(&mut pos)? as usize;
+    let n_cfi_rows = read_u64(&mut pos)? as usize;
+    let n_cfi_saves = read_u64(&mut pos)? as usize;
+    let n_eh_sites = read_u64(&mut pos)? as usize;
+    let mut cstrs: Vec<CString> = Vec::new();
+    let personality_sym = read_opt_cstr(&mut pos, &mut cstrs)?;
     let code_slice = need(&mut pos, code_size)?;
 
-    let mut cstrs: Vec<CString> = Vec::new();
     struct OwnedFunc {
         offset: u64,
         size: u64,
@@ -785,6 +871,16 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
         fold_target: i32,
         exported: u8,
         is_used: u8,
+        has_cfi: u8,
+        decl_loc: u32,
+        lines_start: u32,
+        n_lines: u32,
+        cfi_start: u32,
+        n_cfi: u32,
+        saves_start: u32,
+        n_saves: u32,
+        eh_start: u32,
+        n_eh: u32,
         name: usize,
         link_section: Option<usize>,
     }
@@ -799,6 +895,16 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
             fold_target: read_i32(&mut pos)?,
             exported: read_u8(&mut pos)?,
             is_used: read_u8(&mut pos)?,
+            has_cfi: read_u8(&mut pos)?,
+            decl_loc: read_u32(&mut pos)?,
+            lines_start: read_u32(&mut pos)?,
+            n_lines: read_u32(&mut pos)?,
+            cfi_start: read_u32(&mut pos)?,
+            n_cfi: read_u32(&mut pos)?,
+            saves_start: read_u32(&mut pos)?,
+            n_saves: read_u32(&mut pos)?,
+            eh_start: read_u32(&mut pos)?,
+            n_eh: read_u32(&mut pos)?,
             name: read_cstr(&mut pos, &mut cstrs)?,
             link_section: read_opt_cstr(&mut pos, &mut cstrs)?,
         });
@@ -905,6 +1011,56 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
         });
     }
 
+    let line_bytes = need(&mut pos, n_line_entries * std::mem::size_of::<FtlcLineEntry>())?;
+    let cfi_bytes = need(&mut pos, n_cfi_rows * std::mem::size_of::<FtlcCfiRow>())?;
+    let saves_bytes = need(&mut pos, n_cfi_saves * std::mem::size_of::<FtlcCfiSave>())?;
+    let eh_bytes = need(&mut pos, n_eh_sites * std::mem::size_of::<FtlcEhSite>())?;
+
+    let mut line_entries = Vec::with_capacity(n_line_entries);
+    if n_line_entries > 0 {
+        unsafe {
+            line_entries.set_len(n_line_entries);
+            std::ptr::copy_nonoverlapping(
+                line_bytes.as_ptr(),
+                line_entries.as_mut_ptr() as *mut u8,
+                line_bytes.len(),
+            );
+        }
+    }
+    let mut cfi_rows = Vec::with_capacity(n_cfi_rows);
+    if n_cfi_rows > 0 {
+        unsafe {
+            cfi_rows.set_len(n_cfi_rows);
+            std::ptr::copy_nonoverlapping(
+                cfi_bytes.as_ptr(),
+                cfi_rows.as_mut_ptr() as *mut u8,
+                cfi_bytes.len(),
+            );
+        }
+    }
+    let mut cfi_saves = Vec::with_capacity(n_cfi_saves);
+    if n_cfi_saves > 0 {
+        unsafe {
+            cfi_saves.set_len(n_cfi_saves);
+            std::ptr::copy_nonoverlapping(
+                saves_bytes.as_ptr(),
+                cfi_saves.as_mut_ptr() as *mut u8,
+                saves_bytes.len(),
+            );
+        }
+    }
+    let mut eh_sites = Vec::with_capacity(n_eh_sites);
+    if n_eh_sites > 0 {
+        unsafe {
+            eh_sites.set_len(n_eh_sites);
+            std::ptr::copy_nonoverlapping(
+                eh_bytes.as_ptr(),
+                eh_sites.as_mut_ptr() as *mut u8,
+                eh_bytes.len(),
+            );
+        }
+    }
+
     let cptr = |opt: Option<usize>| -> *const c_char {
         opt.map_or(std::ptr::null(), |i| cstrs[i].as_ptr())
     };
@@ -921,6 +1077,16 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
             fold_target: f.fold_target,
             exported: f.exported,
             is_used: f.is_used,
+            has_cfi: f.has_cfi,
+            decl_loc: f.decl_loc,
+            lines_start: f.lines_start,
+            n_lines: f.n_lines,
+            cfi_start: f.cfi_start,
+            n_cfi: f.n_cfi,
+            saves_start: f.saves_start,
+            n_saves: f.n_saves,
+            eh_start: f.eh_start,
+            n_eh: f.n_eh,
         })
         .collect();
     let glob_rel_vecs: Vec<Vec<FtlcGlobalReloc>> = oglobals
@@ -984,9 +1150,18 @@ fn deserialize_and_write_elf(buf: &[u8]) -> Result<Vec<u8>, String> {
         n_strings: strings.len(),
         relocs: if relocs.is_empty() { std::ptr::null() } else { relocs.as_ptr() },
         n_relocs: relocs.len(),
+        line_entries: if line_entries.is_empty() { std::ptr::null() } else { line_entries.as_ptr() },
+        n_line_entries: line_entries.len(),
+        cfi_rows: if cfi_rows.is_empty() { std::ptr::null() } else { cfi_rows.as_ptr() },
+        n_cfi_rows: cfi_rows.len(),
+        cfi_saves: if cfi_saves.is_empty() { std::ptr::null() } else { cfi_saves.as_ptr() },
+        n_cfi_saves: cfi_saves.len(),
+        eh_sites: if eh_sites.is_empty() { std::ptr::null() } else { eh_sites.as_ptr() },
+        n_eh_sites: eh_sites.len(),
+        personality_sym: cptr(personality_sym),
         internal_handle: std::ptr::null_mut(),
     };
-    obj_writer::write_elf_object(&res)
+    obj_writer::write_elf_object(&res, debug_meta)
 }
 
 impl Drop for Module {

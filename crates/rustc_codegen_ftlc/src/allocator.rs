@@ -69,7 +69,7 @@ pub fn codegen_allocator_if_needed(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
     }
 
     let elf_bytes = ftlc
-        .compile_to_elf_object(0)
+        .compile_to_elf_object(0, None)
         .expect("FTLC allocator shim compile failed");
     let obj_path = tcx
         .output_filenames(())

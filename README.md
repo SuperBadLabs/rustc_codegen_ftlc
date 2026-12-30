@@ -6,7 +6,7 @@
 
 It bridges the classic gap between **Cranelift** (fast compiles, slow optimized code) and **LLVM** (fast code, heavy compile CPU):
 
-- **Top-1,000 `crates.io` Compatibility (`v0.3.2`):** **`961 / 962` (`99.9%`)** Linux `x86_64`-compatible Top-1,000 crates build cleanly at `-O3 -C target-cpu=x86-64-v3 -C panic=abort` (**`100 / 100`** Top 100, **`249 / 249`** Top 250, **`493 / 494`** Top 500, **`83 / 83`** `proc-macro` crates, **`0` regressions** vs `v0.3.1`), and **`170 / 170` (`100.0%`)** of runnable Top-200 unit-test suites pass (**`3,875` individual `#[test]` cases**, **`0` runtime failures**, **`0` crashes/signals**).
+- **Top-1,000 `crates.io` Compatibility (`v0.4.0` / `v0.3.2`):** Under stock **`panic=unwind`** (`v0.4.0`), **`249 / 249` (`100.0%`)** Linux `x86_64`-compatible Top-250 crates and **`83 / 83` (`100.0%`)** `proc-macro` crates build cleanly at `-O3 -C target-cpu=x86-64-v3`, and **`177 / 177` (`100.0%`)** runnable Top-200 unit-test suites pass (**`4,086` individual `#[test]` cases**, **`+211`** tests / **`7` newly unlocked crates**, **`0` runtime failures**, **`0` regressions**). Full Top-1,000 `-C panic=abort` baseline (`v0.3.2`): **`961 / 962` (`99.9%`)** builds (`100/100` Top 100, `493/494` Top 500, `83/83` `proc-macro`).
 - **Runtime Performance (`v0.3.1` baseline, maintained in `v0.3.2`):** **`83.7%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.19×` gap; **all-7 geomean `74.8%`**) — **`90.1%` on `ripgrep`** (`0.97×` on `dir_walk_321`!), **`86.7%` on `tokio`/`axum`** (`1.07×` on `async_plain`), **`84.7%` on `ruff`** (`1.07×` on `ruff format`), **`84.0%` on `wasmi`** (`1.02×` on `sieve`, `5.27×` vs Clif), **`81.2%` on `fd`** (25-run stabilized), **`76.3%` on `simd/codecs`** (`1.04×` on `simd-json`, `1.12×` on `lz4_flex`), and **`37.9%` on `resvg`/`image`** (`png` **`45.66 ms`**, `−11.3%` faster than `v0.3.0` via AVX2 `rotate_counted_loops`!) — **`4.02×` geomean faster than Cranelift `-O3`** (up to **`95.83×`** faster on `ripgrep -ic` Teddy!).
 - **Compile Speed:** **`1.85×` geomean less cold build CPU** than LLVM 23 `-O3` (up to **`2.85×`** less on `ripgrep`, **`2.59×`** less on `resvg`/`image`, **`2.36×`** less on `wasmi`, and **`0.31 s`** incremental rebuilds on the 253-crate `ruff` monorepo — faster than both LLVM and Cranelift).
 - **Correctness:** **`0 DIFF`** bit-for-bit output parity against LLVM 23 `-O3` across all 7 domains (including pixel-exact SVG/PNG/JPEG where Cranelift aborts with `SIGABRT`), **`2,049 / 2,049` (`100%`)** debug upstream unit & integration tests passing (`ripgrep` 1,366 + `ruff` 384 + `fd` 299), **`0` stray `%zmm`/`vmovdqu64`** outside `blake3`'s upstream AVX-512 `.S`, and verified `#[used]`/`#[link_section]`/`SHF_GNU_RETAIN`, `cdylib` (`dlopen`), `proc-macro`, and opt-in `FTLC_CGU_JOBS=N` fork-isolated compilation.
@@ -29,6 +29,12 @@ Measured on **AMD Ryzen 9 9950X3D (16C/32T)**, Ubuntu 24.04 `x86_64`, `rustc 1.1
 | **`sharkdp/fd v10.5.2`** (48 crates, w/ C jemalloc) | `102.4s` vs **`85.2s`** vs `83.2s` | **`1.20×` less** (`0.80s` incr) | `2.53` / **`4.38`** (`−31%` vs Clif) / `6.34 MB` | **`81.2%`** (`1.23×`, 25-run warmed) | **`1.47×` faster** | `0 DIFF` • `299/299` debug tests |
 | **`blake3 + lz4 + cmark + simd-json`** (55 crates) | `17.2s` vs **`11.9s`** vs `11.9s` | **`1.44×` less** (ties Clif) | `0.54` / **`0.70`** (`−42%` vs Clif) / `1.22 MB` | **`76.3%`** (`1.31×` vs LLVM) | **`2.45×` faster** | `0 DIFF` (`blake3` AVX2 vs AVX-512) |
 | **`resvg + tiny-skia + image`** (72 crates) | `79.7s` vs **`30.7s`** vs `26.6s` | **`2.59×` less** | `2.84` / **`5.27`** (`−46%` vs Clif) / `9.79 MB` | **`37.9%`** (`36.1% → 37.9%`, `2.64×`) | **Clif `SIGABRT`** | Bit-for-bit pixel `0 DIFF` |
+
+> **What Changed in `v0.4.0` (DWARF v4 Debuginfo & Full Itanium `panic=unwind` — Stock `cargo test`, `#[should_panic]`, & Doctests):**
+> - **Zero-Dependency DWARF v4 Writer (`crates/ftlc-sys/src/dwarf_eh.rs`, `obj_writer.rs`, `mir_lower.rs`):** Emits `.debug_line`, `.debug_ranges`, `.debug_abbrev`, and `.debug_info` (`DW_LANG_Rust = 0x001c`, `DW_TAG_compile_unit` + `DW_TAG_subprogram`) with zero new Cargo dependencies. Verified with `readelf -wl -wi -wf` (0 warnings/errors), `addr2line`, `gdb -batch` line breakpoints/backtraces, and exact `RUST_BACKTRACE=1` `file.rs:line:col` across `-O0`/`-O3` and `-C debuginfo=1`/`2`. `-C debuginfo=0 -C panic=abort` emits zero `.debug_*`/`.eh_frame`/`.gcc_except_table` sections.
+> - **Full Itanium `panic=unwind`, `.eh_frame` CFI & `.gcc_except_table` LSDA (Patch #21, `FTL2` Fork Protocol):** Added lock-guarded `EhEdge` side-map (`sizeof(Inst) == 64`, `sizeof(Block) == 128`, `sizeof(Function) == 504` preserved untouched), `AsmOp::EhEdgeCheck` / `AsmOp::EhExcPtr`, decoupled `unwind_tables` CFI, `omit_fp_` `stack_bytes` CFI fixes, `FTL1 → FTL2` wire format for `FTLC_CGU_JOBS=N`, real `AssertKind` panic messages, `_Unwind_Resume`, and real `core::intrinsics::catch_unwind`. `cargo-ftlc` now defaults to Rust's standard **`panic=unwind`** (no forced `-C panic=abort` or `-Z panic-abort-tests`).
+> - **`-O3` `panic=unwind` Inlining Parity:** Upgraded `is_trivial_cleanup_bb` to a bounded DFS handling drop-flag `SwitchInt`s, non-indirect dead assigns, and no-op `DropGlue(_, None)` calls (slashing spurious `_Unwind_Resume`-only pads **`97 → 6`**), and enabled 0-call leaf inlining through invoke call sites in `inline.cpp`. On `cargo_shootout` (`-O3 -C debuginfo=0`), **`miniz_oxide`** (`10.28` vs `10.30 ms`), **`sha2_256`** (`26.43` vs `26.37 ms`), and **`regex_lite`** (`72.58` vs `72.73 ms`) match `-C panic=abort` (`indexmap_hm` `+4.4%`, `serde_json` `+16.3%`, ~**`+3.9%`** geomean overhead; compile time `1.61 s` vs `1.67 s`).
+> - **Verified Top-250 / `proc-macro` / Top-200 Stock `panic=unwind` Sweep:** **`249 / 249` (`100.0%`)** Stage-1 `-O3` builds, **`83 / 83` (`100.0%`)** `proc-macro` builds, and **`177 / 177` (`100.0%`)** Stage-2 Top-200 unit tests (**`4,086`** `#[test]` cases, **`+211`** tests, **`0` regressions**), unlocking 7 crates: `cc`, `once_cell`, `parking_lot`, `rustix`, `scopeguard`, `spin`, `webpki-roots`.
 
 > **What Changed in `v0.3.2` (Top-1,000 `crates.io` Fix Sprint: `90.0% → 99.9%` Build · `82.7% → 100.0%` Tests):**
 > - **SysV AMD64 Stack `ByVal` ABI (`apply_backend_patch.py` Patch #19, `ftlc_backend_capi.{h,cpp}`, `abi.rs`, `mir_lower.rs`):** Fixed `PassMode::Indirect { mode: IndirectMode::OnStack }` for `>16`-byte `extern "C"` structs (bit 2 in `restrict_params` + per-mask indirect sentinel `Function*`s avoiding `Inst::imm`/`Inst::callee` union aliasing), eliminating **all `8` `proc-macro` `SIGSEGV`s** (`83/83` = **`100.0%`** `proc-macro` compatibility) and unlocking full LLVM↔FTLC `ByVal` cross-boundary interop.
@@ -97,16 +103,17 @@ git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh
 
-# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.3.2)
+# Build the workspace (ftlc-sys, rustc_codegen_ftlc, cargo-ftlc 0.4.0)
 cargo +nightly build --release --workspace
 ```
 
 ### 3. Compile Any Rust / Cargo Project with `cargo ftlc`
 ```bash
-# 1-command drop-in Cargo wrapper (auto-discovers .so files, sets target/LTO/panic=abort/AVX2)
+# 1-command drop-in Cargo wrapper (stock panic=unwind, auto-discovers .so files, LTO off, AVX2)
 cargo ftlc build --release
 cargo ftlc run --release
-cargo ftlc test --release --lib
+cargo ftlc test
+cargo ftlc test --doc
 
 # Overrides (optional)
 FTLC_TARGET_CPU=x86-64 cargo ftlc build --release
@@ -114,7 +121,7 @@ FTLC_TOOLCHAIN=nightly cargo ftlc test --release
 
 # Or invoke rustc directly:
 export FTLC_SO="$(pwd)/target/release/librustc_codegen_ftlc.so"
-rustc +nightly -Z codegen-backend="$FTLC_SO" -C opt-level=3 -C target-cpu=x86-64-v3 -C panic=abort hello.rs
+rustc +nightly -Z codegen-backend="$FTLC_SO" -C opt-level=3 -C target-cpu=x86-64-v3 -C debuginfo=1 hello.rs
 ```
 
 ### 4. Run the Verification & Shootout Suites
@@ -135,14 +142,14 @@ bash scripts/run_ruff_fd_shootout.sh
 
 ---
 
-## Current Limitations & Roadmap (`v0.3.2`)
+## Current Limitations & Roadmap (`v0.4.0`)
 
-- **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with `-C panic=abort` (handled automatically by `cargo ftlc`). Note: doctests require `panic=unwind` and are skipped when testing with `--lib --tests`.
+- **Target:** Linux `x86_64` (`x86-64` and `x86-64-v3`) with full stock **`panic=unwind`** (`.eh_frame` + Itanium `.gcc_except_table` LSDA), `catch_unwind`, `Drop`-on-unwind, `#[should_panic]`, doctests, and opt-in `-C panic=abort`.
+- **DWARF Debuginfo Scope:** `v0.4.0` emits DWARF v4 `.debug_line`, `.debug_ranges`, `.debug_abbrev`, and `.debug_info` (`DW_TAG_compile_unit` + `DW_TAG_subprogram`) for line-level `gdb`/`addr2line`/`RUST_BACKTRACE=1`. Local variable/type DIEs (`DW_TAG_variable`) are planned for a follow-up release.
 - **Single-Threaded Default per `rustc` Process (`FTLC_CGU_JOBS` Opt-In):** The self-hosted `0 %fs:` `libftlc_backend.so` keeps `Ftl::set_jobs(1)` and `ftlc_sys::Module` `!Send + !Sync`. Opt-in `fork()`-isolated multi-CGU compilation is available via `FTLC_CGU_JOBS=N` (default `1`, since Cargo already parallelizes across crates via separate `rustc` processes).
 - **No Fat LTO:** Set `CARGO_PROFILE_RELEASE_LTO=off` (handled automatically by `cargo ftlc`) for workspaces specifying `lto = true`/`"fat"` (`thin_lto_supported` is disabled automatically).
-- **No Unwinding / DWARF Debuginfo:** `panic=unwind` (`.eh_frame`) and DWARF debug info are not yet emitted.
-- **Inline Assembly Policy:** Supports `syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, and compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.
-- **Roadmap:** Linux & macOS `aarch64` via FTLC's ARM64 backend, further `resvg`/`tiny-skia`/`image` vectorization (`highp::gather`, `f32x16::save_to_u16x16`, `png::filter`), and DWARF/unwind support.
+- **Inline Assembly Policy:** Supports `syscall`, `lock cmpxchg16b`, `vmovdqa`, `cpuid`, `pause`, `sqrtss`/`sqrtsd`, `vfmadd*`, `vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpmovmskb`, `cmov`/`div`, and compiler barriers; panics loudly at compile time on unrecognized output `asm!` instead of silently miscompiling.
+- **Roadmap (`v0.5.0`):** Linux & Apple Silicon macOS `aarch64` via FTLC's ARM64 backend (`ROADMAP.md`), further `resvg`/`tiny-skia`/`image` vectorization (`highp::gather`, `f32x16::save_to_u16x16`), and DWARF variable/type DIEs.
 
 ---
 

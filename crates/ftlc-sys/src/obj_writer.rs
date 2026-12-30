@@ -13,7 +13,7 @@ unsafe fn cstr_to_str<'a>(p: *const std::ffi::c_char) -> &'a str {
     }
 }
 
-pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
+pub fn write_elf_object(res: &FtlcObjResult, debug_meta: Option<&DebugInfoMeta>) -> Result<Vec<u8>, String> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     // Mark non-executable stack (.note.GNU-stack, empty PROGBITS, flags=0) to silence ld warning
     let _gnu_stack = obj.add_section(vec![], b".note.GNU-stack".to_vec(), object::SectionKind::Linker);
@@ -43,6 +43,7 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
     let mut placeholder_syms: Vec<Option<SymbolId>> = vec![None; funcs.len()];
     let mut custom_secs: HashMap<(String, SectionKind), SectionId> = HashMap::new();
     let mut retain_secs: HashMap<SectionId, SectionKind> = HashMap::new();
+    let mut func_debug_infos: Vec<dwarf_eh::FuncSectionInfo<'_>> = Vec::with_capacity(funcs.len());
 
     let mut get_or_add_custom_sec =
         |obj: &mut Object, retain: &mut HashMap<SectionId, SectionKind>, name: &str, kind: SectionKind, is_used: bool| -> SectionId {
@@ -113,6 +114,12 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         func_sec[i] = Some((sec, entry_val));
         if end > start {
             span_table.push((f.span_offset, f.span_offset + f.size, sec, sec_off));
+            func_debug_infos.push(dwarf_eh::FuncSectionInfo {
+                name: unsafe { cstr_to_str(f.name) },
+                sym: f,
+                sec,
+                sec_off,
+            });
         }
         defined_sym_by_name.insert(name, sym);
     }
@@ -416,6 +423,16 @@ pub fn write_elf_object(res: &FtlcObjResult) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| format!("add text reloc failed: {e}"))?;
     }
+
+    // 7. Emit DWARF v4 debug sections (.debug_line, .debug_ranges, .debug_abbrev, .debug_info)
+    if let Some(meta) = debug_meta {
+        dwarf_eh::emit_dwarf_sections(&mut obj, res, &func_debug_infos, meta)?;
+    }
+
+    // 8. Emit .eh_frame (CFI) + .gcc_except_table.<fn> (Itanium LSDA)
+    dwarf_eh::emit_eh_sections(&mut obj, res, &func_debug_infos, &mut |obj, pers_name| {
+        get_or_add_extern(obj, &defined_sym_by_name, &mut extern_syms, pers_name, SymbolKind::Text)
+    })?;
 
     // Apply SHF_GNU_RETAIN on any section holding #[used] items so --gc-sections preserves them
     for (sec_id, kind) in retain_secs {

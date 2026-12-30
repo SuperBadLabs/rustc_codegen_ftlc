@@ -20,9 +20,15 @@ struct FtlcMod {
     UnorderedMap<const Function*, uint8_t> func_used;
     UnorderedMap<int32_t, std::string> global_sections;
     UnorderedMap<int32_t, uint8_t> global_used;
+    bool emit_debug_lines = false;
+    bool emit_unwind_tables = false;
+    std::string personality_sym;
 
     ~FtlcMod() {
-        for (Function* f : owned_funcs) delete f;
+        for (Function* f : owned_funcs) {
+            clear_eh_edges(*f);
+            delete f;
+        }
     }
 
     Function* get_indirect_sentinel(uint64_t stack_mask = 0) {
@@ -66,7 +72,26 @@ struct FtlcObjHandle {
     std::vector<FtlcStringSym> strings;
     std::vector<std::string> str_data;
     std::vector<FtlcCodeReloc> relocs;
+    std::vector<FtlcLineEntry> line_entries;
+    std::vector<FtlcCfiRow> cfi_rows;
+    std::vector<FtlcCfiSave> cfi_saves;
+    std::vector<FtlcEhSite> eh_sites;
+    std::string personality_sym;
 };
+
+static uint32_t g_capi_cur_loc = 0;
+
+static inline void capi_stamp_loc(Function* fn, Inst* i) {
+    if (g_capi_cur_loc != 0) {
+        if (fn->lines.size() <= usize(i->id)) fn->lines.resize(usize(i->id) + 1, 0);
+        fn->lines[usize(i->id)] = g_capi_cur_loc;
+    }
+}
+
+static inline void capi_append(Function* fn, Block* blk, Inst* i) {
+    capi_stamp_loc(fn, i);
+    blk->append(i);
+}
 
 static Ty to_ty(uint8_t t) { return static_cast<Ty>(t); }
 
@@ -166,6 +191,16 @@ void ftlc_mod_set_isa(FtlcMod* m, int enable_avx2, int enable_fma, int enable_po
     if (enable_fma) isa |= Fma;
     if (enable_popcnt) isa |= Popcnt | Lzcnt;
     m->mod.isa = isa;
+}
+
+void ftlc_mod_set_debug_options(FtlcMod* m, int emit_debug_lines, int emit_unwind_tables, const char* personality_sym) {
+    m->emit_debug_lines = emit_debug_lines != 0;
+    m->emit_unwind_tables = emit_unwind_tables != 0;
+    if (personality_sym && personality_sym[0] != '\0') {
+        m->personality_sym = personality_sym;
+    } else {
+        m->personality_sym.clear();
+    }
 }
 
 void ftlc_mod_dump_ir(FtlcMod* m) {
@@ -353,6 +388,44 @@ void ftlc_block_set_cold(FtlcBlock* b, int hard_cold) {
     }
 }
 
+void ftlc_block_set_handler(FtlcBlock* b) {
+    auto* blk = reinterpret_cast<Block*>(b);
+    blk->in_handler = true;
+    blk->cold = true;
+}
+
+void ftlc_func_set_decl_loc(FtlcFn* f, uint32_t loc_id) {
+    reinterpret_cast<Function*>(f)->decl_line = loc_id;
+}
+
+void ftlc_func_set_cur_loc(FtlcFn* /*f*/, uint32_t loc_id) {
+    g_capi_cur_loc = loc_id;
+}
+
+void ftlc_func_add_eh_edge(FtlcFn* f, FtlcInst* call_inst, FtlcBlock* landing_bb, uint8_t kind) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    eh_edges_of(*fn, true)->push_back({reinterpret_cast<Inst*>(call_inst), reinterpret_cast<Block*>(landing_bb), kind});
+}
+
+FtlcInst* ftlc_emit_eh_edge_check(FtlcFn* f, FtlcBlock* b) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    auto* blk = reinterpret_cast<Block*>(b);
+    Inst* i = fn->new_inst(Op::Syscall, Ty::I32);
+    i->imm = asm_imm(AsmOp::EhEdgeCheck);
+    i->boolean = true;
+    capi_append(fn, blk, i);
+    return reinterpret_cast<FtlcInst*>(i);
+}
+
+FtlcInst* ftlc_emit_eh_exc_ptr(FtlcFn* f, FtlcBlock* b) {
+    auto* fn = reinterpret_cast<Function*>(f);
+    auto* blk = reinterpret_cast<Block*>(b);
+    Inst* i = fn->new_inst(Op::Syscall, Ty::I64);
+    i->imm = asm_imm(AsmOp::EhExcPtr);
+    capi_append(fn, blk, i);
+    return reinterpret_cast<FtlcInst*>(i);
+}
+
 void ftlc_inst_set_flags(FtlcInst* i, uint8_t tbaa, int nsw, int inbounds) {
     auto* inst = reinterpret_cast<Inst*>(i);
     if (tbaa) inst->tbaa = tbaa;
@@ -374,7 +447,7 @@ FtlcInst* ftlc_emit_const(FtlcFn* f, FtlcBlock* b, uint8_t ty, int64_t val) {
     else if (ft == Ty::I32) val = i32(val);
     Inst* i = fn->new_inst(Op::Const, ft);
     i->imm = val;
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -383,7 +456,7 @@ FtlcInst* ftlc_emit_fconst(FtlcFn* f, FtlcBlock* b, uint8_t ty, double val) {
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::FConst, to_ty(ty));
     i->fimm = val;
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -402,7 +475,7 @@ FtlcInst* ftlc_emit_arg(FtlcFn* f, FtlcBlock* b, uint8_t ty, int32_t index) {
     }
     Inst* i = fn->new_inst(Op::Arg, ft);
     i->imm = index;
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -412,7 +485,7 @@ FtlcInst* ftlc_emit_alloca(FtlcFn* f, FtlcBlock* b, int64_t size, uint32_t align
     Inst* i = fn->new_inst(Op::Alloca, Ty::I64);
     i->imm = size > 0 ? size : 1;
     i->set_align(align > 0 ? align : 1);
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -431,7 +504,7 @@ FtlcInst* ftlc_emit_global_addr(FtlcFn* f, FtlcBlock* b, int32_t glob_idx) {
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::GlobalAddr, Ty::I64);
     i->imm = glob_idx;
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -440,7 +513,7 @@ FtlcInst* ftlc_emit_str_addr(FtlcFn* f, FtlcBlock* b, int32_t str_idx) {
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::StrAddr, Ty::I64);
     i->imm = str_idx;
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -453,7 +526,7 @@ FtlcInst* ftlc_emit_load(FtlcFn* f, FtlcBlock* b, uint8_t ty, uint8_t mem_ty, in
     i->mem_signed = (ft == Ty::I8 || ft == Ty::I16) ? false : (is_signed != 0);
     if (align > 0) i->set_align(align);
     i->ops.push_back(reinterpret_cast<Inst*>(ptr));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -465,7 +538,7 @@ void ftlc_emit_store(FtlcFn* f, FtlcBlock* b, uint8_t mem_ty, FtlcInst* ptr, Ftl
     if (align > 0) i->set_align(align);
     i->ops.push_back(reinterpret_cast<Inst*>(ptr));
     i->ops.push_back(reinterpret_cast<Inst*>(val));
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 FtlcInst* ftlc_emit_binop(FtlcFn* f, FtlcBlock* b, uint8_t binop, uint8_t ty, FtlcInst* lhs, FtlcInst* rhs) {
@@ -476,7 +549,7 @@ FtlcInst* ftlc_emit_binop(FtlcFn* f, FtlcBlock* b, uint8_t binop, uint8_t ty, Ft
     if (is_compare(op)) i->boolean = true;
     i->ops.push_back(reinterpret_cast<Inst*>(lhs));
     i->ops.push_back(reinterpret_cast<Inst*>(rhs));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -498,7 +571,7 @@ FtlcInst* ftlc_emit_unop(FtlcFn* f, FtlcBlock* b, uint8_t unop, uint8_t ty, Ftlc
     }
     Inst* i = fn->new_inst(op, dst_ty);
     i->ops.push_back(src);
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -508,7 +581,7 @@ FtlcInst* ftlc_emit_fround(FtlcFn* f, FtlcBlock* b, uint8_t ty, int32_t mode, Ft
     Inst* i = fn->new_inst(Op::FRound, to_ty(ty));
     i->imm = i64(mode);
     i->ops.push_back(reinterpret_cast<Inst*>(x));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -520,7 +593,7 @@ FtlcInst* ftlc_emit_ovf(FtlcFn* f, FtlcBlock* b, uint8_t ovf_kind, FtlcInst* lhs
     i->boolean = true;
     i->ops.push_back(reinterpret_cast<Inst*>(lhs));
     i->ops.push_back(reinterpret_cast<Inst*>(rhs));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -531,7 +604,7 @@ FtlcInst* ftlc_emit_select(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* cond, 
     i->ops.push_back(reinterpret_cast<Inst*>(cond));
     i->ops.push_back(reinterpret_cast<Inst*>(tval));
     i->ops.push_back(reinterpret_cast<Inst*>(fval));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -546,7 +619,7 @@ void ftlc_emit_memcopy(FtlcFn* f, FtlcBlock* b, FtlcInst* dst, FtlcInst* src, in
     if (align > 0) i->set_align(align);
     i->ops.push_back(reinterpret_cast<Inst*>(dst));
     i->ops.push_back(reinterpret_cast<Inst*>(src));
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 FtlcInst* ftlc_emit_call(FtlcFn* f, FtlcBlock* b, FtlcFn* callee, uint8_t ret_ty, FtlcInst* const* args, size_t n_args) {
@@ -555,7 +628,7 @@ FtlcInst* ftlc_emit_call(FtlcFn* f, FtlcBlock* b, FtlcFn* callee, uint8_t ret_ty
     Inst* i = fn->new_inst(Op::Call, to_ty(ret_ty));
     i->callee = reinterpret_cast<Function*>(callee);
     for (size_t k = 0; k < n_args; ++k) i->ops.push_back(reinterpret_cast<Inst*>(args[k]));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -566,7 +639,7 @@ FtlcInst* ftlc_emit_call_indirect_stack(FtlcMod* m, FtlcFn* f, FtlcBlock* b, uin
     i->callee = m->get_indirect_sentinel(stack_mask);
     i->ops.push_back(reinterpret_cast<Inst*>(fn_ptr));
     for (size_t k = 0; k < n_args; ++k) i->ops.push_back(reinterpret_cast<Inst*>(args[k]));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -581,7 +654,7 @@ FtlcInst* ftlc_emit_gop(FtlcFn* f, FtlcBlock* b, int64_t enc, FtlcInst* x, FtlcI
     i->imm = enc;
     i->ops.push_back(reinterpret_cast<Inst*>(x));
     i->ops.push_back(reinterpret_cast<Inst*>(y));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -590,7 +663,7 @@ FtlcInst* ftlc_emit_rdtsc(FtlcFn* f, FtlcBlock* b) {
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Syscall, Ty::I64);
     i->imm = asm_imm(AsmOp::Rdtsc);
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -601,7 +674,7 @@ FtlcInst* ftlc_emit_call_hi(FtlcFn* f, FtlcBlock* b, uint8_t hi_ty, FtlcInst* ca
     fn->has_call_hi = true;
     Inst* i = fn->new_inst(Op::CallHi, to_ty(hi_ty));
     i->ops.push_back(ci);
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -615,7 +688,7 @@ FtlcInst* ftlc_emit_vbinop(
     i->mem = to_ty(lane_ty);
     i->ops.push_back(reinterpret_cast<Inst*>(lhs));
     i->ops.push_back(reinterpret_cast<Inst*>(rhs));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -628,7 +701,7 @@ FtlcInst* ftlc_emit_vop(
     i->mem = to_ty(lane_ty);
     i->imm = enc;
     for (size_t k = 0; k < n_ops; ++k) i->ops.push_back(reinterpret_cast<Inst*>(ops[k]));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -638,7 +711,7 @@ FtlcInst* ftlc_emit_vtoint(FtlcFn* f, FtlcBlock* b, uint8_t ret_ty, int64_t kind
     Inst* i = fn->new_inst(Op::VToInt, to_ty(ret_ty));
     i->imm = kind;
     i->ops.push_back(reinterpret_cast<Inst*>(vec));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -649,7 +722,7 @@ FtlcInst* ftlc_emit_vsplat(FtlcFn* f, FtlcBlock* b, uint8_t vec_ty, uint8_t lane
     i->mem = to_ty(lane_ty);
     i->imm = imm;
     i->ops.push_back(reinterpret_cast<Inst*>(scalar));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -657,7 +730,7 @@ FtlcInst* ftlc_emit_phi(FtlcFn* f, FtlcBlock* b, uint8_t ty) {
     auto* fn = reinterpret_cast<Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Phi, to_ty(ty));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -710,7 +783,7 @@ FtlcInst* ftlc_emit_atomic(
     i->ops.push_back(rax_op);
     if (ptr) i->ops.push_back(reinterpret_cast<Inst*>(ptr));
     if (val) i->ops.push_back(reinterpret_cast<Inst*>(val));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -722,7 +795,7 @@ FtlcInst* ftlc_emit_syscall(
     Inst* i = fn->new_inst(Op::Syscall, to_ty(ret_ty));
     i->imm = asm_imm(AsmOp::Syscall, 0);
     for (size_t k = 0; k < n_args; ++k) i->ops.push_back(reinterpret_cast<Inst*>(args[k]));
-    blk->append(i);
+    capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
 }
 
@@ -731,7 +804,7 @@ void ftlc_emit_br(FtlcFn* f, FtlcBlock* b, FtlcBlock* target) {
     auto* blk = reinterpret_cast<Block*>(b);
     auto* tgt = reinterpret_cast<Block*>(target);
     Inst* i = fn->new_inst(Op::Br, Ty::None);
-    blk->append(i);
+    capi_append(fn, blk, i);
     blk->succs = {tgt};
 }
 
@@ -740,7 +813,7 @@ void ftlc_emit_condbr(FtlcFn* f, FtlcBlock* b, FtlcInst* cond, FtlcBlock* then_b
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::CondBr, Ty::None);
     i->ops.push_back(reinterpret_cast<Inst*>(cond));
-    blk->append(i);
+    capi_append(fn, blk, i);
     blk->succs = {reinterpret_cast<Block*>(then_b), reinterpret_cast<Block*>(else_b)};
 }
 
@@ -785,7 +858,7 @@ void ftlc_emit_switch(
     u32 end = u32(fn->switch_cases.size());
     i->imm = i64(fn->switches.size());
     fn->switches.push_back({begin, end});
-    blk->append(i);
+    capi_append(fn, blk, i);
     blk->succs = succs;
 }
 
@@ -793,7 +866,7 @@ void ftlc_emit_ret_void(FtlcFn* f, FtlcBlock* b) {
     auto* fn = reinterpret_cast<Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Ret, Ty::None);
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 void ftlc_emit_ret(FtlcFn* f, FtlcBlock* b, FtlcInst* val) {
@@ -801,7 +874,7 @@ void ftlc_emit_ret(FtlcFn* f, FtlcBlock* b, FtlcInst* val) {
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Ret, Ty::None);
     i->ops.push_back(reinterpret_cast<Inst*>(val));
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 void ftlc_emit_ret2(FtlcFn* f, FtlcBlock* b, FtlcInst* lo, FtlcInst* hi) {
@@ -810,14 +883,14 @@ void ftlc_emit_ret2(FtlcFn* f, FtlcBlock* b, FtlcInst* lo, FtlcInst* hi) {
     Inst* i = fn->new_inst(Op::Ret, Ty::None);
     i->ops.push_back(reinterpret_cast<Inst*>(lo));
     i->ops.push_back(reinterpret_cast<Inst*>(hi));
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 void ftlc_emit_unreachable(FtlcFn* f, FtlcBlock* b) {
     auto* fn = reinterpret_cast<Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
     Inst* i = fn->new_inst(Op::Unreachable, Ty::None);
-    blk->append(i);
+    capi_append(fn, blk, i);
 }
 
 static void devirtualize_const_fn_calls(Module& mod) {
@@ -901,7 +974,8 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
     opts.pie = true;
     opts.isa = m->mod.isa;
     opts.cxx = false;
-    opts.debug = false;
+    opts.debug = m->emit_debug_lines;
+    opts.unwind_tables = m->emit_unwind_tables;
     opts.symbols = false;
 
     h->exec = std::make_unique<Executable>(opts);
@@ -909,6 +983,12 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
     const LinkImage& link = h->exec->finish_image();
 
     h->code.assign(link.code, link.code + link.code_size);
+    h->personality_sym = m->personality_sym;
+
+    UnorderedMap<const Function*, const FuncDebug*> dbg_by_fn;
+    for (const FuncDebug& d : link.funcs) {
+        if (d.func) dbg_by_fn.emplace(d.func, &d);
+    }
 
     // Map defined Function* -> index in h->funcs from exact LinkImage::func_spans (preserves ICF twins & entry offsets)
     UnorderedMap<const Function*, i32> fn_index;
@@ -944,6 +1024,41 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
             fs.fold_target = -1;
             fs.exported = export_kind_of(sp.func);
             fs.is_used = used;
+            fs.decl_loc = sp.func->decl_line;
+            if (!sp.folded_into) {
+                if (auto dit = dbg_by_fn.find(sp.func); dit != dbg_by_fn.end()) {
+                    const FuncDebug* d = dit->second;
+                    u32 sp_start = sp.span_start;
+                    u32 sp_end = sp.span_start + sp.span_size;
+                    fs.lines_start = uint32_t(h->line_entries.size());
+                    for (const auto& l : d->lines) {
+                        if (l.first >= sp_start && l.first < sp_end && l.second != 0) {
+                            h->line_entries.push_back({l.first - sp_start, l.second});
+                        }
+                    }
+                    fs.n_lines = uint32_t(h->line_entries.size()) - fs.lines_start;
+                    fs.has_cfi = d->has_cfi ? 1 : 0;
+                    fs.cfi_start = uint32_t(h->cfi_rows.size());
+                    for (const CfiRow& r : d->cfi) {
+                        if (r.at >= sp_start && r.at <= sp_end) {
+                            h->cfi_rows.push_back({r.at - sp_start, r.cfa_off, r.cfa_reg, r.saved});
+                        }
+                    }
+                    fs.n_cfi = uint32_t(h->cfi_rows.size()) - fs.cfi_start;
+                    fs.saves_start = uint32_t(h->cfi_saves.size());
+                    for (const auto& sv : d->saves) {
+                        h->cfi_saves.push_back({sv.first, sv.second});
+                    }
+                    fs.n_saves = uint32_t(h->cfi_saves.size()) - fs.saves_start;
+                    fs.eh_start = uint32_t(h->eh_sites.size());
+                    for (const auto& es : d->eh_sites) {
+                        if (es.call_start >= sp_start && es.call_end <= sp_end && es.lp_offset >= sp_start && es.lp_offset < sp_end) {
+                            h->eh_sites.push_back({es.call_start - sp_start, es.call_end - sp_start, es.lp_offset - sp_start, es.kind});
+                        }
+                    }
+                    fs.n_eh = uint32_t(h->eh_sites.size()) - fs.eh_start;
+                }
+            }
             h->funcs.push_back(fs);
         }
         for (size_t k = 0; k < link.func_spans.size(); ++k) {
@@ -1166,6 +1281,15 @@ int ftlc_mod_compile(FtlcMod* m, int opt_level, FtlcObjResult* out) {
     out->n_strings = h->strings.size();
     out->relocs = h->relocs.empty() ? nullptr : h->relocs.data();
     out->n_relocs = h->relocs.size();
+    out->line_entries = h->line_entries.empty() ? nullptr : h->line_entries.data();
+    out->n_line_entries = h->line_entries.size();
+    out->cfi_rows = h->cfi_rows.empty() ? nullptr : h->cfi_rows.data();
+    out->n_cfi_rows = h->cfi_rows.size();
+    out->cfi_saves = h->cfi_saves.empty() ? nullptr : h->cfi_saves.data();
+    out->n_cfi_saves = h->cfi_saves.size();
+    out->eh_sites = h->eh_sites.empty() ? nullptr : h->eh_sites.data();
+    out->n_eh_sites = h->eh_sites.size();
+    out->personality_sym = h->personality_sym.empty() ? nullptr : h->personality_sym.c_str();
     out->internal_handle = h;
     return 0;
 }
@@ -1222,7 +1346,7 @@ int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd) {
     int rc = ftlc_mod_compile(m, opt_level, &res);
     if (rc != 0) return rc;
     bool ok = true;
-    uint32_t magic = 0x46544C31u; // "FTL1"
+    uint32_t magic = 0x46544C32u; // "FTL2"
     ok = ok && write_val<uint32_t>(fd, magic);
     ok = ok && write_val<uint32_t>(fd, res.code_align);
     ok = ok && write_val<uint64_t>(fd, uint64_t(res.code_size));
@@ -1230,6 +1354,11 @@ int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd) {
     ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_globals));
     ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_strings));
     ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_relocs));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_line_entries));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_cfi_rows));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_cfi_saves));
+    ok = ok && write_val<uint64_t>(fd, uint64_t(res.n_eh_sites));
+    ok = ok && write_opt_cstr(fd, res.personality_sym);
     if (ok && res.code_size > 0) ok = raw_write_all(fd, res.code, res.code_size);
     for (size_t i = 0; ok && i < res.n_funcs; ++i) {
         const FtlcFuncSym& f = res.funcs[i];
@@ -1241,6 +1370,16 @@ int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd) {
         ok = ok && write_val<int32_t>(fd, f.fold_target);
         ok = ok && write_val<uint8_t>(fd, f.exported);
         ok = ok && write_val<uint8_t>(fd, f.is_used);
+        ok = ok && write_val<uint8_t>(fd, f.has_cfi);
+        ok = ok && write_val<uint32_t>(fd, f.decl_loc);
+        ok = ok && write_val<uint32_t>(fd, f.lines_start);
+        ok = ok && write_val<uint32_t>(fd, f.n_lines);
+        ok = ok && write_val<uint32_t>(fd, f.cfi_start);
+        ok = ok && write_val<uint32_t>(fd, f.n_cfi);
+        ok = ok && write_val<uint32_t>(fd, f.saves_start);
+        ok = ok && write_val<uint32_t>(fd, f.n_saves);
+        ok = ok && write_val<uint32_t>(fd, f.eh_start);
+        ok = ok && write_val<uint32_t>(fd, f.n_eh);
         ok = ok && write_cstr(fd, f.name);
         ok = ok && write_opt_cstr(fd, f.link_section);
     }
@@ -1286,6 +1425,14 @@ int ftlc_mod_compile_to_fd(FtlcMod* m, int opt_level, int fd) {
         ok = ok && write_val<int64_t>(fd, cr.addend);
         ok = ok && write_opt_cstr(fd, cr.target_name);
     }
+    if (ok && res.n_line_entries > 0)
+        ok = raw_write_all(fd, res.line_entries, res.n_line_entries * sizeof(FtlcLineEntry));
+    if (ok && res.n_cfi_rows > 0)
+        ok = raw_write_all(fd, res.cfi_rows, res.n_cfi_rows * sizeof(FtlcCfiRow));
+    if (ok && res.n_cfi_saves > 0)
+        ok = raw_write_all(fd, res.cfi_saves, res.n_cfi_saves * sizeof(FtlcCfiSave));
+    if (ok && res.n_eh_sites > 0)
+        ok = raw_write_all(fd, res.eh_sites, res.n_eh_sites * sizeof(FtlcEhSite));
     ftlc_obj_result_free(&res);
     return ok ? 0 : -1;
 }

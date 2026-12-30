@@ -131,6 +131,30 @@ enum FtlcTargetKind {
     FTLC_TARGET_STRING      = 3, /* index into strings[] */
 };
 
+typedef struct FtlcLineEntry {
+    uint32_t offset; /* offset relative to function span_offset */
+    uint32_t loc_id; /* 1-based caller DebugInfoMeta location index */
+} FtlcLineEntry;
+
+typedef struct FtlcCfiRow {
+    uint32_t at;     /* offset relative to function span_offset */
+    int32_t cfa_off;
+    uint8_t cfa_reg;
+    uint8_t saved;
+} FtlcCfiRow;
+
+typedef struct FtlcCfiSave {
+    uint8_t dwarf_reg;
+    int16_t cfa_off;
+} FtlcCfiSave;
+
+typedef struct FtlcEhSite {
+    uint32_t call_start; /* offset relative to function span_offset */
+    uint32_t call_end;   /* offset relative to function span_offset */
+    uint32_t lp_offset;  /* offset relative to function span_offset */
+    uint8_t kind;        /* 0=cleanup, 1=catch_all, 2=terminate */
+} FtlcEhSite;
+
 typedef struct FtlcFuncSym {
     const char* name;
     const char* link_section;
@@ -142,6 +166,16 @@ typedef struct FtlcFuncSym {
     int32_t fold_target;   /* -1 if own span; else index into funcs[] of canonical twin */
     uint8_t exported;      /* 0=internal, 1=global, 2=weak */
     uint8_t is_used;       /* 1 if #[used] / SHF_GNU_RETAIN */
+    uint8_t has_cfi;       /* 1 if CFI rows/saves available */
+    uint32_t decl_loc;     /* 1-based declaration loc_id (0 if none) */
+    uint32_t lines_start;
+    uint32_t n_lines;
+    uint32_t cfi_start;
+    uint32_t n_cfi;
+    uint32_t saves_start;
+    uint32_t n_saves;
+    uint32_t eh_start;
+    uint32_t n_eh;
 } FtlcFuncSym;
 
 typedef struct FtlcGlobalReloc {
@@ -202,6 +236,20 @@ typedef struct FtlcObjResult {
     const FtlcCodeReloc* relocs;
     size_t n_relocs;
 
+    const FtlcLineEntry* line_entries;
+    size_t n_line_entries;
+
+    const FtlcCfiRow* cfi_rows;
+    size_t n_cfi_rows;
+
+    const FtlcCfiSave* cfi_saves;
+    size_t n_cfi_saves;
+
+    const FtlcEhSite* eh_sites;
+    size_t n_eh_sites;
+
+    const char* personality_sym;
+
     void* internal_handle;
 } FtlcObjResult;
 
@@ -209,6 +257,7 @@ typedef struct FtlcObjResult {
 FtlcMod* ftlc_mod_new(void);
 void ftlc_mod_free(FtlcMod* m);
 void ftlc_mod_set_isa(FtlcMod* m, int enable_avx2, int enable_fma, int enable_popcnt);
+void ftlc_mod_set_debug_options(FtlcMod* m, int emit_debug_lines, int emit_unwind_tables, const char* personality_sym);
 void ftlc_mod_dump_ir(FtlcMod* m);
 
 /* Globals & strings */
@@ -236,6 +285,12 @@ void ftlc_func_set_param_attrs(FtlcFn* f, int32_t param_idx, int is_restrict, ui
 void ftlc_func_set_link_section(FtlcMod* m, FtlcFn* f, const char* section, int is_used);
 void ftlc_global_set_link_section(FtlcMod* m, int32_t glob_idx, const char* section, int is_used);
 void ftlc_block_set_cold(FtlcBlock* b, int hard_cold);
+void ftlc_block_set_handler(FtlcBlock* b);
+void ftlc_func_set_decl_loc(FtlcFn* f, uint32_t loc_id);
+void ftlc_func_set_cur_loc(FtlcFn* f, uint32_t loc_id);
+void ftlc_func_add_eh_edge(FtlcFn* f, FtlcInst* call_inst, FtlcBlock* landing_bb, uint8_t kind);
+FtlcInst* ftlc_emit_eh_edge_check(FtlcFn* f, FtlcBlock* b);
+FtlcInst* ftlc_emit_eh_exc_ptr(FtlcFn* f, FtlcBlock* b);
 void ftlc_inst_set_flags(FtlcInst* i, uint8_t tbaa, int nsw, int inbounds);
 FtlcBlock* ftlc_func_add_block(FtlcFn* f);
 

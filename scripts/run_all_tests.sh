@@ -45,5 +45,51 @@ echo "============================================================"
     --target-dir "$TMP/cargo_ftlc_cli" --quiet
 
 echo "============================================================"
+echo "6. DWARF v4 debuginfo & panic=unwind verification"
+echo "============================================================"
+UNWIND_TMP="$TMP/unwind_v4"
+mkdir -p "$UNWIND_TMP"
+for cfg in "o0:-C opt-level=0" "o3:-C opt-level=3" "o3_dbg1:-C opt-level=3 -C debuginfo=1"; do
+    name="${cfg%%:*}"
+    flags="${cfg#*:}"
+    rustc +nightly --edition 2021 -Z codegen-backend="$SO" -C panic=unwind -C target-cpu=x86-64-v3 \
+        $flags "$ROOT/tests/unwind_tests.rs" -o "$UNWIND_TMP/unwind_$name"
+    "$UNWIND_TMP/unwind_$name" >/dev/null
+    echo "--> PASS tests/unwind_tests.rs [$name]"
+done
+for sec in -wl -wf; do
+    out="$(readelf "$sec" "$UNWIND_TMP/unwind_o3_dbg1" 2>&1)"
+    if printf '%s\n' "$out" | grep -iE '^(readelf: )?(warning|error):'; then
+        echo "ERROR: readelf $sec reported warnings/errors" >&2
+        exit 1
+    fi
+    echo "--> PASS readelf $sec (exit 0, 0 warnings/errors)"
+done
+cat > "$UNWIND_TMP/should_panic_smoke.rs" <<'EOF'
+#[test]
+#[should_panic(expected = "boom")]
+fn catches_explicit_panic() {
+    panic!("boom!");
+}
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn catches_oob_panic() {
+    let a = [1, 2, 3];
+    let i = std::hint::black_box(5usize);
+    let _ = a[i];
+}
+#[test]
+#[should_panic(expected = "divide by zero")]
+fn catches_div0_panic() {
+    let d = std::hint::black_box(0i32);
+    let _ = std::hint::black_box(42i32) / d;
+}
+EOF
+rustc +nightly --edition 2021 --test -Z codegen-backend="$SO" -C panic=unwind -C opt-level=3 \
+    -C target-cpu=x86-64-v3 "$UNWIND_TMP/should_panic_smoke.rs" -o "$UNWIND_TMP/should_panic_smoke"
+"$UNWIND_TMP/should_panic_smoke" --quiet
+echo "--> PASS rustc --test #[should_panic] (-O3)"
+
+echo "============================================================"
 echo "ALL TESTS & FLAGSHIP SMOKE CHECKS PASSED (0 DIFF)"
 echo "============================================================"

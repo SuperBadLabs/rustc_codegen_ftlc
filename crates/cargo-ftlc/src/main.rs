@@ -145,7 +145,6 @@ fn main() -> ExitCode {
     };
 
     let subcmd = raw_args[0].as_str();
-    let is_test = matches!(subcmd, "test" | "t" | "bench");
 
     let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
     let push_flag = |dst: &mut String, flag: &str| {
@@ -158,14 +157,8 @@ fn main() -> ExitCode {
     if !has_flag_prefix(&rustflags, "codegen-backend=") {
         push_flag(&mut rustflags, &format!("-Z codegen-backend={codegen_so}"));
     }
-    if !has_flag_prefix(&rustflags, "panic=") {
-        push_flag(&mut rustflags, "-C panic=abort");
-    }
     if !has_flag_prefix(&rustflags, "target-cpu=") {
         push_flag(&mut rustflags, &format!("-C target-cpu={target_cpu}"));
-    }
-    if is_test && !has_flag_prefix(&rustflags, "panic-abort-tests") {
-        push_flag(&mut rustflags, "-Z panic-abort-tests");
     }
 
     let mut cargo_args: Vec<String> = Vec::with_capacity(raw_args.len() + 3);

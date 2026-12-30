@@ -39,7 +39,7 @@ jobs:
           path: |
             .ftlc-bin
             ftlc
-          key: ftlc-${{ env.FTLC_VERSION }}-x64-linux-v2
+          key: ftlc-${{ env.FTLC_VERSION }}-x64-linux-v3
 
       - name: Download FTLC 0.5.5 (binary + source)
         if: steps.ftlc-cache.outputs.cache-hit != 'true'

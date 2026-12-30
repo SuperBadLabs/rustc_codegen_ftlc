@@ -1,17 +1,118 @@
 use crate::abi::{self, ArgAbiKind, LoweredFnAbi, RetAbi};
-use ftlc_sys::{BinOp, FtlcApi, FtlcBlock, FtlcFn, FtlcInst, Module as FtlcModule, OvfKind, Ty as FtlcTy, UnOp};
+use ftlc_sys::{BinOp, DebugInfoMeta, FtlcApi, FtlcBlock, FtlcFn, FtlcInst, Module as FtlcModule, OvfKind, Ty as FtlcTy, UnOp};
 use rustc_abi::{BackendRepr, FieldIdx, TagEncoding, Variants};
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::{AllocId, Scalar as MirScalar};
 use rustc_middle::mir::{
-    self, AggregateKind, BasicBlock, BinOp as MirBinOp, CastKind, Const, ConstOperand, ConstValue,
-    Local, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind, UnOp as MirUnOp,
+    self, AggregateKind, AssertKind, BasicBlock, BinOp as MirBinOp, CastKind, Const, ConstOperand,
+    ConstValue, Local, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind,
+    UnOp as MirUnOp, UnwindAction, UnwindTerminateReason,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, TyAndLayout};
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypingEnv};
-use rustc_span::Spanned;
+use rustc_span::{Span, Spanned, DUMMY_SP};
 use std::collections::HashMap;
+
+pub struct DebugMetaBuilder {
+    pub meta: DebugInfoMeta,
+    dir_map: HashMap<String, u32>,
+    file_map: HashMap<(u32, String), u32>,
+    loc_map: HashMap<(u32, u32, u16), u32>,
+}
+
+impl DebugMetaBuilder {
+    pub fn new(tcx: TyCtxt<'_>) -> Self {
+        let comp_dir = tcx
+            .sess
+            .opts
+            .working_dir
+            .path(rustc_span::RemapPathScopeComponents::DEBUGINFO)
+            .to_string_lossy()
+            .into_owned();
+        let cu_name = tcx
+            .sess
+            .io
+            .input
+            .opt_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string());
+        Self {
+            meta: DebugInfoMeta {
+                producer: "rustc_codegen_ftlc v0.4.0".to_string(),
+                comp_dir,
+                cu_name,
+                dirs: Vec::new(),
+                files: Vec::new(),
+                locs: Vec::new(),
+            },
+            dir_map: HashMap::new(),
+            file_map: HashMap::new(),
+            loc_map: HashMap::new(),
+        }
+    }
+
+    pub fn intern_span(&mut self, tcx: TyCtxt<'_>, span: Span) -> u32 {
+        if span.is_dummy() {
+            return 0;
+        }
+        let sp = if span.from_expansion() {
+            let cs = span.source_callsite();
+            if cs.is_dummy() { span } else { cs }
+        } else {
+            span
+        };
+        let sm = tcx.sess.source_map();
+        let loc = sm.lookup_char_pos(sp.lo());
+        let line = loc.line as u32;
+        if line == 0 {
+            return 0;
+        }
+        let col = (loc.col_display.saturating_add(1)).min(u16::MAX as usize) as u16;
+        let path_str = loc.file.name.prefer_remapped_unconditionally().to_string();
+        if path_str.is_empty() || path_str.starts_with('<') {
+            return 0;
+        }
+        let p = std::path::Path::new(&path_str);
+        let dir_str = p
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let file_str = p
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone());
+        let dir_idx = if dir_str.is_empty() {
+            0u32
+        } else if let Some(&id) = self.dir_map.get(&dir_str) {
+            id
+        } else {
+            self.meta.dirs.push(dir_str.clone());
+            let id = self.meta.dirs.len() as u32;
+            self.dir_map.insert(dir_str, id);
+            id
+        };
+        let fkey = (dir_idx, file_str);
+        let file_idx = if let Some(&id) = self.file_map.get(&fkey) {
+            id
+        } else {
+            self.meta.files.push(fkey.clone());
+            let id = self.meta.files.len() as u32;
+            self.file_map.insert(fkey, id);
+            id
+        };
+        let lkey = (file_idx, line, col);
+        if let Some(&id) = self.loc_map.get(&lkey) {
+            id
+        } else {
+            self.meta.locs.push(lkey);
+            let id = self.meta.locs.len() as u32;
+            self.loc_map.insert(lkey, id);
+            id
+        }
+    }
+}
 
 pub(crate) fn ty_is_signed(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Int(_))
@@ -26,12 +127,16 @@ pub struct CodegenCx<'tcx> {
     pub local_statics: HashMap<DefId, bool>,
     pub alloc_globals: HashMap<AllocId, i32>,
     pub abort_fn: Option<*mut FtlcFn>,
+    pub unwind_resume_fn: Option<*mut FtlcFn>,
     pub defined_instances: std::collections::HashSet<Instance<'tcx>>,
     pub has_avx2: bool,
+    pub emit_debug_lines: bool,
+    pub unwind_enabled: bool,
+    pub debug_meta: Option<DebugMetaBuilder>,
 }
 
 impl<'tcx> CodegenCx<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, emit_debug_lines: bool, unwind_enabled: bool) -> Self {
         let ftlc = FtlcModule::new();
         Self {
             tcx,
@@ -42,9 +147,34 @@ impl<'tcx> CodegenCx<'tcx> {
             local_statics: HashMap::new(),
             alloc_globals: HashMap::new(),
             abort_fn: None,
+            unwind_resume_fn: None,
             defined_instances: std::collections::HashSet::new(),
             has_avx2: false,
+            emit_debug_lines,
+            unwind_enabled,
+            debug_meta: if emit_debug_lines { Some(DebugMetaBuilder::new(tcx)) } else { None },
         }
+    }
+
+    pub fn take_debug_meta(&mut self) -> Option<DebugInfoMeta> {
+        self.debug_meta.take().map(|b| b.meta)
+    }
+
+    pub fn intern_span(&mut self, span: Span) -> u32 {
+        let tcx = self.tcx;
+        match self.debug_meta.as_mut() {
+            Some(b) => b.intern_span(tcx, span),
+            None => 0,
+        }
+    }
+
+    pub fn get_unwind_resume_fn(&mut self) -> *mut FtlcFn {
+        if let Some(f) = self.unwind_resume_fn {
+            return f;
+        }
+        let f = self.ftlc.add_func_extern("_Unwind_Resume", FtlcTy::None, &[FtlcTy::I64], false);
+        self.unwind_resume_fn = Some(f);
+        f
     }
 
     pub fn typing_env(&self) -> TypingEnv<'tcx> {
@@ -210,6 +340,12 @@ impl<'tcx> CodegenCx<'tcx> {
 
         let api = self.ftlc.api();
         let entry_block = unsafe { (api.func_add_block)(ftlc_fn) };
+        if self.emit_debug_lines {
+            let decl_loc = self.intern_span(mir.span);
+            if decl_loc != 0 {
+                unsafe { (api.func_set_decl_loc)(ftlc_fn, decl_loc) };
+            }
+        }
 
         let reachable = self.compute_reachable_bbs(instance, mir);
         let mut bb_map: Vec<*mut FtlcBlock> = Vec::with_capacity(mir.basic_blocks.len());
@@ -235,6 +371,9 @@ impl<'tcx> CodegenCx<'tcx> {
             sret_ptr: None,
             caller_location: None,
             shared_trap_bb: None,
+            exc_ptr_slot: None,
+            cleanup_lp_cache: HashMap::new(),
+            terminate_lp_cache: HashMap::new(),
             bb_const_simd: HashMap::new(),
             bb_splat_scalar: HashMap::new(),
             bb_fn_ptr: HashMap::new(),
@@ -245,6 +384,7 @@ impl<'tcx> CodegenCx<'tcx> {
         };
 
         fx.lower_function();
+        unsafe { (api.func_set_cur_loc)(ftlc_fn, 0) };
     }
 
     pub(crate) fn is_elided_overflow_assert(&self, msg: &mir::AssertMessage<'tcx>) -> bool {
@@ -286,6 +426,143 @@ impl<'tcx> CodegenCx<'tcx> {
         }
     }
 
+    pub(crate) fn is_trivial_cleanup_bb(
+        &self,
+        instance: Instance<'tcx>,
+        mir: &'tcx mir::Body<'tcx>,
+        start: BasicBlock,
+    ) -> bool {
+        fn op_is_non_indirect<'tcx>(op: &Operand<'tcx>) -> bool {
+            match op {
+                Operand::Constant(_) | Operand::RuntimeChecks(_) => true,
+                Operand::Copy(p) | Operand::Move(p) => !p.is_indirect(),
+            }
+        }
+        fn dfs<'tcx>(
+            cx: &CodegenCx<'tcx>,
+            instance: Instance<'tcx>,
+            mir: &'tcx mir::Body<'tcx>,
+            bb: BasicBlock,
+            visited: &mut [u8],
+            count: &mut usize,
+        ) -> bool {
+            let idx = bb.as_usize();
+            match visited[idx] {
+                2 => return true,
+                1 => return false, // cycle
+                _ => {}
+            }
+            if *count >= 64 {
+                return false;
+            }
+            *count += 1;
+            visited[idx] = 1;
+
+            let bb_data = &mir.basic_blocks[bb];
+            for stmt in &bb_data.statements {
+                match &stmt.kind {
+                    StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::StorageAlloc(_)
+                    | StatementKind::Nop
+                    | StatementKind::FakeRead(_)
+                    | StatementKind::AscribeUserType(..)
+                    | StatementKind::Coverage(_)
+                    | StatementKind::ConstEvalCounter
+                    | StatementKind::PlaceMention(_)
+                    | StatementKind::BackwardIncompatibleDropHint { .. } => {}
+                    StatementKind::SetDiscriminant { place, .. } => {
+                        if place.is_indirect() {
+                            return false;
+                        }
+                    }
+                    StatementKind::Assign(assign) => {
+                        let (place, rvalue) = assign.as_ref();
+                        if place.is_indirect() {
+                            return false;
+                        }
+                        let ok = match rvalue {
+                            Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => op_is_non_indirect(op),
+                            Rvalue::Discriminant(p) => !p.is_indirect(),
+                            _ => false,
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+
+            let trivial = match &bb_data.terminator.kind {
+                TerminatorKind::UnwindResume | TerminatorKind::Unreachable => true,
+                TerminatorKind::Goto { target, .. }
+                | TerminatorKind::FalseUnwind { real_target: target, .. } => {
+                    dfs(cx, instance, mir, *target, visited, count)
+                }
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    if !op_is_non_indirect(discr) {
+                        false
+                    } else if let Some(val) = cx.eval_const_int_operand(instance, discr) {
+                        dfs(cx, instance, mir, targets.target_for_value(val), visited, count)
+                    } else {
+                        targets
+                            .all_targets()
+                            .iter()
+                            .all(|&t| dfs(cx, instance, mir, t, visited, count))
+                    }
+                }
+                TerminatorKind::Drop { place, target, .. } => {
+                    let raw_ty = place.ty(mir, cx.tcx).ty;
+                    let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                        cx.tcx,
+                        cx.typing_env(),
+                        ty::EarlyBinder::bind(cx.tcx, raw_ty),
+                    );
+                    let drop_inst = Instance::resolve_drop_glue(cx.tcx, ty);
+                    if matches!(drop_inst.def, InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))) {
+                        dfs(cx, instance, mir, *target, visited, count)
+                    } else {
+                        false
+                    }
+                }
+                TerminatorKind::Call { func, target: Some(t), .. } => {
+                    let raw_fty = func.ty(mir, cx.tcx);
+                    let fty = instance.instantiate_mir_and_normalize_erasing_regions(
+                        cx.tcx,
+                        cx.typing_env(),
+                        ty::EarlyBinder::bind(cx.tcx, raw_fty),
+                    );
+                    if let ty::FnDef(def_id, substs) = fty.kind() {
+                        let inst = Instance::expect_resolve(
+                            cx.tcx,
+                            cx.typing_env(),
+                            def_id,
+                            substs.skip_binder(),
+                            DUMMY_SP,
+                        );
+                        if matches!(inst.def, InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))) {
+                            dfs(cx, instance, mir, *t, visited, count)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if trivial {
+                visited[idx] = 2;
+            }
+            trivial
+        }
+
+        let mut visited = vec![0u8; mir.basic_blocks.len()];
+        let mut count = 0usize;
+        dfs(self, instance, mir, start, &mut visited, &mut count)
+    }
+
     fn compute_reachable_bbs(&self, instance: Instance<'tcx>, mir: &'tcx mir::Body<'tcx>) -> Vec<bool> {
         let n = mir.basic_blocks.len();
         let mut reachable = vec![false; n];
@@ -313,12 +590,50 @@ impl<'tcx> CodegenCx<'tcx> {
                         }
                     }
                 }
-                TerminatorKind::Assert { cond, expected, target, .. } => {
+                TerminatorKind::Assert { cond, expected, target, unwind, .. } => {
                     if !reachable[target.as_usize()] {
                         reachable[target.as_usize()] = true;
                         stack.push(*target);
                     }
+                    if self.unwind_enabled {
+                        if let UnwindAction::Cleanup(cbb) = *unwind {
+                            if !self.is_trivial_cleanup_bb(instance, mir, cbb) && !reachable[cbb.as_usize()] {
+                                reachable[cbb.as_usize()] = true;
+                                stack.push(cbb);
+                            }
+                        }
+                    }
                     let _ = (cond, expected);
+                }
+                TerminatorKind::Call { target, unwind, .. } => {
+                    if let Some(t) = *target {
+                        if !reachable[t.as_usize()] {
+                            reachable[t.as_usize()] = true;
+                            stack.push(t);
+                        }
+                    }
+                    if self.unwind_enabled {
+                        if let UnwindAction::Cleanup(cbb) = *unwind {
+                            if !self.is_trivial_cleanup_bb(instance, mir, cbb) && !reachable[cbb.as_usize()] {
+                                reachable[cbb.as_usize()] = true;
+                                stack.push(cbb);
+                            }
+                        }
+                    }
+                }
+                TerminatorKind::Drop { target, unwind, .. } => {
+                    if !reachable[target.as_usize()] {
+                        reachable[target.as_usize()] = true;
+                        stack.push(*target);
+                    }
+                    if self.unwind_enabled {
+                        if let UnwindAction::Cleanup(cbb) = *unwind {
+                            if !self.is_trivial_cleanup_bb(instance, mir, cbb) && !reachable[cbb.as_usize()] {
+                                reachable[cbb.as_usize()] = true;
+                                stack.push(cbb);
+                            }
+                        }
+                    }
                 }
                 _ => {
                     for t in term.successors() {
@@ -363,6 +678,9 @@ pub(crate) struct FnCx<'a, 'tcx> {
     pub(crate) sret_ptr: Option<*mut FtlcInst>,
     pub(crate) caller_location: Option<*mut FtlcInst>,
     pub(crate) shared_trap_bb: Option<*mut FtlcBlock>,
+    pub(crate) exc_ptr_slot: Option<*mut FtlcInst>,
+    pub(crate) cleanup_lp_cache: HashMap<BasicBlock, *mut FtlcBlock>,
+    pub(crate) terminate_lp_cache: HashMap<u8, *mut FtlcBlock>,
     pub(crate) bb_const_simd: HashMap<Local, Vec<u64>>,
     pub(crate) bb_splat_scalar: HashMap<Local, (*mut FtlcInst, FtlcTy)>,
     pub(crate) bb_fn_ptr: HashMap<Local, *mut FtlcFn>,
@@ -841,6 +1159,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             let mut stmt_idx = 0usize;
             while stmt_idx < bb_data.statements.len() {
                 self.cur_bb_stmt_idx = stmt_idx;
+                if self.cx.emit_debug_lines {
+                    let loc = self.cx.intern_span(bb_data.statements[stmt_idx].source_info.span);
+                    unsafe { (self.api.func_set_cur_loc)(self.ftlc_fn, loc) };
+                }
                 if let Some(next_idx) = self.try_lower_consecutive_store_casts(&bb_data.statements, stmt_idx) {
                     stmt_idx = next_idx;
                     continue;
@@ -851,6 +1173,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             self.cur_bb_stmts = std::ptr::null();
             self.cur_bb_stmts_len = 0;
             self.cur_bb_stmt_idx = 0;
+            if self.cx.emit_debug_lines {
+                let loc = self.cx.intern_span(bb_data.terminator.source_info.span);
+                unsafe { (self.api.func_set_cur_loc)(self.ftlc_fn, loc) };
+            }
             self.lower_terminator(&bb_data.terminator);
         }
     }
@@ -2745,7 +3071,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     }
                 }
             }
-            TerminatorKind::Assert { cond, expected, target, msg, .. } => {
+            TerminatorKind::Assert { cond, expected, target, msg, unwind } => {
                 let ok_bb = self.bb_map[target.as_usize()];
                 if self.cx.is_elided_overflow_assert(msg.as_ref()) {
                     unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, ok_bb) };
@@ -2760,6 +3086,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (v, l) = self.lower_operand(cond);
                 let (vi, vt) = self.val_as_scalar(v, l);
                 let cond32 = self.coerce_int(vi, vt, FtlcTy::I32, false);
+                if self.cx.unwind_enabled {
+                    let fail_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    unsafe { (self.api.block_set_cold)(fail_bb, 1) };
+                    if *expected {
+                        unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, cond32, ok_bb, fail_bb) };
+                    } else {
+                        unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, cond32, fail_bb, ok_bb) };
+                    }
+                    let saved = self.cur_bb;
+                    self.cur_bb = fail_bb;
+                    self.lower_assert_panic_call(msg.as_ref(), *unwind, term.source_info.span);
+                    self.cur_bb = saved;
+                    return;
+                }
                 let trap_bb = match self.shared_trap_bb {
                     Some(tb) => tb,
                     None => {
@@ -2783,11 +3123,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, cond32, trap_bb, ok_bb) };
                 }
             }
-            TerminatorKind::Call { func, args, destination, target, fn_span, .. } => {
-                self.lower_call(func, args, *destination, *target, *fn_span);
+            TerminatorKind::Call { func, args, destination, target, unwind, fn_span, .. } => {
+                self.lower_call(func, args, *destination, *target, *unwind, *fn_span);
             }
-            TerminatorKind::Drop { place, target, .. } => {
+            TerminatorKind::Drop { place, target, unwind, .. } => {
                 let pr = self.lower_place(*place);
+                let tbb = self.bb_map[target.as_usize()];
                 let drop_inst = Instance::resolve_drop_glue(self.cx.tcx, pr.layout.ty);
                 if !matches!(drop_inst.def, InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))) {
                     if let ty::Dynamic(_, _) = pr.layout.ty.kind() {
@@ -2796,11 +3137,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         let zero = self.emit_const(FtlcTy::I64, 0);
                         let is_nonnull = self.emit_binop(BinOp::Ne, FtlcTy::I32, drop_fn_ptr, zero);
                         let call_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
-                        let tbb = self.bb_map[target.as_usize()];
                         unsafe { (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, is_nonnull, call_bb, tbb) };
                         let saved = self.cur_bb;
                         self.cur_bb = call_bb;
-                        unsafe {
+                        let ci = unsafe {
                             (self.api.emit_call_indirect)(
                                 self.cx.ftlc.raw(),
                                 self.ftlc_fn,
@@ -2809,9 +3149,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                 drop_fn_ptr,
                                 [pr.ptr].as_ptr(),
                                 1,
-                            );
-                            (self.api.emit_br)(self.ftlc_fn, self.cur_bb, tbb);
-                        }
+                            )
+                        };
+                        self.emit_invoke_edge(ci, tbb, *unwind);
                         self.cur_bb = saved;
                         return;
                     } else {
@@ -2820,7 +3160,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         if let Some(m) = pr.extra {
                             cargs.push(m);
                         }
-                        unsafe {
+                        let ci = unsafe {
                             (self.api.emit_call)(
                                 self.ftlc_fn,
                                 self.cur_bb,
@@ -2828,11 +3168,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                 FtlcTy::None as u8,
                                 cargs.as_ptr(),
                                 cargs.len(),
-                            );
-                        }
+                            )
+                        };
+                        self.emit_invoke_edge(ci, tbb, *unwind);
+                        return;
                     }
                 }
-                let tbb = self.bb_map[target.as_usize()];
                 unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, tbb) };
             }
             TerminatorKind::InlineAsm { template, operands, targets, .. } => {
@@ -3470,13 +3811,306 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     unsafe { (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb) };
                 }
             }
-            TerminatorKind::Unreachable | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_) => unsafe {
+            TerminatorKind::Unreachable => unsafe {
                 if self.cur_bb != self.bb_map[0] {
                     (self.api.block_set_cold)(self.cur_bb, 1);
                 }
                 (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
             },
+            TerminatorKind::UnwindResume => {
+                if self.cx.unwind_enabled {
+                    unsafe {
+                        if self.cur_bb != self.bb_map[0] {
+                            (self.api.block_set_cold)(self.cur_bb, 1);
+                        }
+                    }
+                    let slot = self.get_or_create_exc_ptr_slot();
+                    let exc = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, slot, 8);
+                    let resume_fn = self.cx.get_unwind_resume_fn();
+                    unsafe {
+                        (self.api.emit_call)(
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            resume_fn,
+                            FtlcTy::None as u8,
+                            [exc].as_ptr(),
+                            1,
+                        );
+                        (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
+                    }
+                } else {
+                    unsafe {
+                        if self.cur_bb != self.bb_map[0] {
+                            (self.api.block_set_cold)(self.cur_bb, 1);
+                        }
+                        (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb);
+                    }
+                }
+            }
+            TerminatorKind::UnwindTerminate(reason) => {
+                unsafe {
+                    if self.cur_bb != self.bb_map[0] {
+                        (self.api.block_set_cold)(self.cur_bb, 1);
+                    }
+                }
+                if self.cx.unwind_enabled {
+                    let def_id = self.cx.tcx.require_lang_item(reason.lang_item(), DUMMY_SP);
+                    let inst = Instance::mono(self.cx.tcx, def_id);
+                    let callee = self.cx.get_or_declare_fn(inst);
+                    let mut cargs = Vec::new();
+                    if inst.def.requires_caller_location(self.cx.tcx) {
+                        let loc_layout = self.cx.layout_of(self.cx.tcx.types.usize);
+                        let loc_val = self.current_caller_location_val(self.mir.span, loc_layout);
+                        let (lv, _) = self.val_as_scalar(loc_val, loc_layout);
+                        cargs.push(lv);
+                    }
+                    unsafe {
+                        (self.api.emit_call)(
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            callee,
+                            FtlcTy::None as u8,
+                            cargs.as_ptr(),
+                            cargs.len(),
+                        );
+                    }
+                }
+                unsafe { (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb) };
+            }
             other => panic!("unsupported TerminatorKind in FTLC backend: {other:?}"),
+        }
+    }
+
+    fn current_caller_location_val(&mut self, span: Span, loc_layout: TyAndLayout<'tcx>) -> Val {
+        if let Some(loc) = self.caller_location {
+            Val::Scalar(loc, FtlcTy::I64)
+        } else {
+            let cv = self.cx.tcx.span_as_caller_location(span);
+            self.lower_const_value(cv, loc_layout)
+        }
+    }
+
+    fn get_or_create_exc_ptr_slot(&mut self) -> *mut FtlcInst {
+        if let Some(slot) = self.exc_ptr_slot {
+            return slot;
+        }
+        let slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+        self.exc_ptr_slot = Some(slot);
+        slot
+    }
+
+    fn get_or_create_cleanup_lp(&mut self, cleanup_bb: BasicBlock) -> *mut FtlcBlock {
+        if let Some(&lp) = self.cleanup_lp_cache.get(&cleanup_bb) {
+            return lp;
+        }
+        let slot = self.get_or_create_exc_ptr_slot();
+        let lp = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+        unsafe { (self.api.block_set_handler)(lp) };
+        let exc = unsafe { (self.api.emit_eh_exc_ptr)(self.ftlc_fn, lp) };
+        unsafe { (self.api.emit_store)(self.ftlc_fn, lp, FtlcTy::I64 as u8, slot, exc, 8) };
+        let target = self.bb_map[cleanup_bb.as_usize()];
+        unsafe { (self.api.emit_br)(self.ftlc_fn, lp, target) };
+        self.cleanup_lp_cache.insert(cleanup_bb, lp);
+        lp
+    }
+
+    fn get_or_create_terminate_lp(&mut self, reason: UnwindTerminateReason) -> *mut FtlcBlock {
+        let key = match reason {
+            UnwindTerminateReason::Abi => 0u8,
+            UnwindTerminateReason::InCleanup => 1u8,
+        };
+        if let Some(&lp) = self.terminate_lp_cache.get(&key) {
+            return lp;
+        }
+        let lp = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+        unsafe { (self.api.block_set_handler)(lp) };
+        let def_id = self.cx.tcx.require_lang_item(reason.lang_item(), DUMMY_SP);
+        let inst = Instance::mono(self.cx.tcx, def_id);
+        let callee = self.cx.get_or_declare_fn(inst);
+        let mut cargs = Vec::new();
+        if inst.def.requires_caller_location(self.cx.tcx) {
+            let saved = self.cur_bb;
+            self.cur_bb = lp;
+            let loc_layout = self.cx.layout_of(self.cx.tcx.types.usize);
+            let loc_val = self.current_caller_location_val(self.mir.span, loc_layout);
+            let (lv, _) = self.val_as_scalar(loc_val, loc_layout);
+            cargs.push(lv);
+            self.cur_bb = saved;
+        }
+        unsafe {
+            (self.api.emit_call)(
+                self.ftlc_fn,
+                lp,
+                callee,
+                FtlcTy::None as u8,
+                cargs.as_ptr(),
+                cargs.len(),
+            );
+            (self.api.emit_unreachable)(self.ftlc_fn, lp);
+        }
+        self.terminate_lp_cache.insert(key, lp);
+        lp
+    }
+
+    fn normalize_unwind(&self, unwind: UnwindAction) -> UnwindAction {
+        match unwind {
+            UnwindAction::Cleanup(cbb)
+                if !self.cx.unwind_enabled || self.cx.is_trivial_cleanup_bb(self.instance, self.mir, cbb) =>
+            {
+                UnwindAction::Continue
+            }
+            other => other,
+        }
+    }
+
+    fn emit_invoke_edge(&mut self, call_inst: *mut FtlcInst, normal_bb: *mut FtlcBlock, unwind: UnwindAction) {
+        let unwind = self.normalize_unwind(unwind);
+        if !self.cx.unwind_enabled {
+            unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, normal_bb) };
+            return;
+        }
+        match unwind {
+            UnwindAction::Cleanup(cbb) => {
+                let lp = self.get_or_create_cleanup_lp(cbb);
+                unsafe {
+                    (self.api.func_add_eh_edge)(self.ftlc_fn, call_inst, lp, 0);
+                    let chk = (self.api.emit_eh_edge_check)(self.ftlc_fn, self.cur_bb);
+                    (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, chk, lp, normal_bb);
+                }
+            }
+            UnwindAction::Terminate(reason) => {
+                let lp = self.get_or_create_terminate_lp(reason);
+                unsafe {
+                    (self.api.func_add_eh_edge)(self.ftlc_fn, call_inst, lp, 2);
+                    let chk = (self.api.emit_eh_edge_check)(self.ftlc_fn, self.cur_bb);
+                    (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, chk, lp, normal_bb);
+                }
+            }
+            UnwindAction::Continue | UnwindAction::Unreachable => unsafe {
+                (self.api.emit_br)(self.ftlc_fn, self.cur_bb, normal_bb);
+            },
+        }
+    }
+
+    fn lower_assert_panic_call(&mut self, msg: &mir::AssertMessage<'tcx>, unwind: UnwindAction, span: Span) {
+        let unwind = self.normalize_unwind(unwind);
+        let loc_layout = self.cx.layout_of(self.cx.tcx.types.usize);
+        let loc_val = self.current_caller_location_val(span, loc_layout);
+        let (loc_ptr, _) = self.val_as_scalar(loc_val, loc_layout);
+
+        let call_inst = match msg {
+            AssertKind::BoundsCheck { len, index } => {
+                let (idx_v, idx_l) = self.lower_operand(index);
+                let (idx_i, idx_t) = self.val_as_scalar(idx_v, idx_l);
+                let idx64 = self.coerce_int(idx_i, idx_t, FtlcTy::I64, false);
+                let (len_v, len_l) = self.lower_operand(len);
+                let (len_i, len_t) = self.val_as_scalar(len_v, len_l);
+                let len64 = self.coerce_int(len_i, len_t, FtlcTy::I64, false);
+                let def_id = self.cx.tcx.require_lang_item(LangItem::PanicBoundsCheck, DUMMY_SP);
+                let callee = self.cx.get_or_declare_fn(Instance::mono(self.cx.tcx, def_id));
+                unsafe {
+                    (self.api.emit_call)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        callee,
+                        FtlcTy::None as u8,
+                        [idx64, len64, loc_ptr].as_ptr(),
+                        3,
+                    )
+                }
+            }
+            AssertKind::MisalignedPointerDereference { required, found } => {
+                let (req_v, req_l) = self.lower_operand(required);
+                let (req_i, req_t) = self.val_as_scalar(req_v, req_l);
+                let req64 = self.coerce_int(req_i, req_t, FtlcTy::I64, false);
+                let (fnd_v, fnd_l) = self.lower_operand(found);
+                let (fnd_i, fnd_t) = self.val_as_scalar(fnd_v, fnd_l);
+                let fnd64 = self.coerce_int(fnd_i, fnd_t, FtlcTy::I64, false);
+                let def_id = self.cx.tcx.require_lang_item(LangItem::PanicMisalignedPointerDereference, DUMMY_SP);
+                let callee = self.cx.get_or_declare_fn(Instance::mono(self.cx.tcx, def_id));
+                unsafe {
+                    (self.api.emit_call)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        callee,
+                        FtlcTy::None as u8,
+                        [req64, fnd64, loc_ptr].as_ptr(),
+                        3,
+                    )
+                }
+            }
+            AssertKind::NullPointerDereference => {
+                let def_id = self.cx.tcx.require_lang_item(LangItem::PanicNullPointerDereference, DUMMY_SP);
+                let callee = self.cx.get_or_declare_fn(Instance::mono(self.cx.tcx, def_id));
+                unsafe {
+                    (self.api.emit_call)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        callee,
+                        FtlcTy::None as u8,
+                        [loc_ptr].as_ptr(),
+                        1,
+                    )
+                }
+            }
+            AssertKind::InvalidEnumConstruction(source) => {
+                let (sv, sl) = self.lower_operand(source);
+                let (lo, hi) = self.val_as_i128(sv, sl);
+                let def_id = self.cx.tcx.require_lang_item(LangItem::PanicInvalidEnumConstruction, DUMMY_SP);
+                let callee = self.cx.get_or_declare_fn(Instance::mono(self.cx.tcx, def_id));
+                unsafe {
+                    (self.api.emit_call)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        callee,
+                        FtlcTy::None as u8,
+                        [lo, hi, loc_ptr].as_ptr(),
+                        3,
+                    )
+                }
+            }
+            other => {
+                let text = match other {
+                    AssertKind::Overflow(MirBinOp::Add, ..) => "attempt to add with overflow",
+                    AssertKind::Overflow(MirBinOp::Sub, ..) => "attempt to subtract with overflow",
+                    AssertKind::Overflow(MirBinOp::Mul, ..) => "attempt to multiply with overflow",
+                    AssertKind::Overflow(MirBinOp::Div, ..) => "attempt to divide with overflow",
+                    AssertKind::Overflow(MirBinOp::Rem, ..) => "attempt to calculate the remainder with overflow",
+                    AssertKind::Overflow(MirBinOp::Shl, ..) => "attempt to shift left with overflow",
+                    AssertKind::Overflow(MirBinOp::Shr, ..) => "attempt to shift right with overflow",
+                    AssertKind::OverflowNeg(_) => "attempt to negate with overflow",
+                    AssertKind::DivisionByZero(_) => "attempt to divide by zero",
+                    AssertKind::RemainderByZero(_) => "attempt to calculate the remainder with a divisor of zero",
+                    AssertKind::ResumedAfterReturn(_) => "async fn resumed after completion",
+                    AssertKind::ResumedAfterPanic(_) => "async fn resumed after panicking",
+                    AssertKind::ResumedAfterDrop(_) => "async fn resumed after async drop",
+                    _ => "assertion failed",
+                };
+                let bytes = text.as_bytes();
+                let sidx = self.cx.ftlc.add_string(bytes);
+                let ptr = unsafe { (self.api.emit_str_addr)(self.ftlc_fn, self.cur_bb, sidx) };
+                let len = self.emit_const(FtlcTy::I64, bytes.len() as i64);
+                let def_id = self.cx.tcx.require_lang_item(LangItem::Panic, DUMMY_SP);
+                let callee = self.cx.get_or_declare_fn(Instance::mono(self.cx.tcx, def_id));
+                unsafe {
+                    (self.api.emit_call)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        callee,
+                        FtlcTy::None as u8,
+                        [ptr, len, loc_ptr].as_ptr(),
+                        3,
+                    )
+                }
+            }
+        };
+
+        if self.cx.unwind_enabled && matches!(unwind, UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)) {
+            let unreach_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+            unsafe { (self.api.emit_unreachable)(self.ftlc_fn, unreach_bb) };
+            self.emit_invoke_edge(call_inst, unreach_bb, unwind);
+        } else {
+            unsafe { (self.api.emit_unreachable)(self.ftlc_fn, self.cur_bb) };
         }
     }
 
@@ -3486,6 +4120,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         args: &[Spanned<Operand<'tcx>>],
         destination: Place<'tcx>,
         target: Option<BasicBlock>,
+        unwind: UnwindAction,
         fn_span: rustc_span::Span,
     ) {
         let func_ty = self.monomorphize(func.ty(self.mir, self.cx.tcx));
@@ -3881,6 +4516,30 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
         };
 
+        let unwind = self.normalize_unwind(unwind);
+        let has_invoke = self.cx.unwind_enabled
+            && matches!(unwind, UnwindAction::Cleanup(_) | UnwindAction::Terminate(_));
+        let post_call_bb = if has_invoke {
+            Some(unsafe { (self.api.func_add_block)(self.ftlc_fn) })
+        } else {
+            None
+        };
+
+        let pair_hi = if let RetAbi::Pair(_, tb) = abi.ret {
+            let hi_ty = match tb {
+                FtlcTy::I8 | FtlcTy::I16 => FtlcTy::I32,
+                other => other,
+            };
+            Some(unsafe { (self.api.emit_call_hi)(self.ftlc_fn, self.cur_bb, hi_ty as u8, call_inst) })
+        } else {
+            None
+        };
+
+        if let Some(pbb) = post_call_bb {
+            self.emit_invoke_edge(call_inst, pbb, unwind);
+            self.cur_bb = pbb;
+        }
+
         match abi.ret {
             RetAbi::Void | RetAbi::Indirect => {}
             RetAbi::Direct(rt) => {
@@ -3892,11 +4551,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.store_val_to_ptr(dst_ref.ptr, dst_ref.layout, Val::Scalar(rv, rt));
             }
             RetAbi::Pair(ta, tb) => {
-                let hi_ty = match tb {
-                    FtlcTy::I8 | FtlcTy::I16 => FtlcTy::I32,
-                    other => other,
-                };
-                let hi = unsafe { (self.api.emit_call_hi)(self.ftlc_fn, self.cur_bb, hi_ty as u8, call_inst) };
+                let hi = pair_hi.unwrap();
                 let lo_v = if matches!(ta, FtlcTy::I8 | FtlcTy::I16) {
                     self.coerce_int(call_inst, FtlcTy::I32, ta, false)
                 } else {
@@ -3953,6 +4608,65 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let (fp, _) = self.val_as_scalar(fv, fl);
                 let (dv, dl) = self.lower_operand(&args[1].node);
                 let (dp, _) = self.val_as_scalar(dv, dl);
+                if self.cx.unwind_enabled && args.len() >= 3 {
+                    let (cv, cl) = self.lower_operand(&args[2].node);
+                    let (cp, _) = self.val_as_scalar(cv, cl);
+                    // Store data & catch_fn in entry allocas so they are 100% preserved at landing pad entry.
+                    let data_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+                    let catch_slot = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 8, 8) };
+                    self.emit_store(FtlcTy::I64, data_slot, dp, 8);
+                    self.emit_store(FtlcTy::I64, catch_slot, cp, 8);
+
+                    let call_args = [dp];
+                    let ci = unsafe {
+                        (self.api.emit_call_indirect)(
+                            self.cx.ftlc.raw(),
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            FtlcTy::None as u8,
+                            fp,
+                            call_args.as_ptr(),
+                            1,
+                        )
+                    };
+                    let ok_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    let catch_lp_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    let join_bb = unsafe { (self.api.func_add_block)(self.ftlc_fn) };
+                    unsafe {
+                        (self.api.block_set_handler)(catch_lp_bb);
+                        (self.api.func_add_eh_edge)(self.ftlc_fn, ci, catch_lp_bb, 1);
+                        let chk = (self.api.emit_eh_edge_check)(self.ftlc_fn, self.cur_bb);
+                        (self.api.emit_condbr)(self.ftlc_fn, self.cur_bb, chk, catch_lp_bb, ok_bb);
+                    }
+
+                    // Normal return path: store 0i32
+                    self.cur_bb = ok_bb;
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(self.emit_const(FtlcTy::I32, 0), FtlcTy::I32));
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, join_bb) };
+
+                    // Catch landing pad: call catch_fn(data, exc_ptr), store 1i32
+                    self.cur_bb = catch_lp_bb;
+                    let exc = unsafe { (self.api.emit_eh_exc_ptr)(self.ftlc_fn, catch_lp_bb) };
+                    let saved_dp = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, data_slot, 8);
+                    let saved_cp = self.emit_load(FtlcTy::I64, FtlcTy::I64, false, catch_slot, 8);
+                    let catch_args = [saved_dp, exc];
+                    unsafe {
+                        (self.api.emit_call_indirect)(
+                            self.cx.ftlc.raw(),
+                            self.ftlc_fn,
+                            self.cur_bb,
+                            FtlcTy::None as u8,
+                            saved_cp,
+                            catch_args.as_ptr(),
+                            2,
+                        );
+                    }
+                    self.store_val_to_ptr(dst.ptr, dst.layout, Val::Scalar(self.emit_const(FtlcTy::I32, 1), FtlcTy::I32));
+                    unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, join_bb) };
+
+                    self.cur_bb = join_bb;
+                    return true;
+                }
                 let call_args = [dp];
                 unsafe {
                     (self.api.emit_call_indirect)(

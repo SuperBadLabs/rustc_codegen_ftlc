@@ -1389,4 +1389,603 @@ patch(
         }""",
 )
 
+# 21. v0.4.0: DWARF debug lines, decoupled unwind_tables CFI, stack_bytes CFI fix,
+#     and zero-sizeof(Inst)-growth Itanium EH invoke / landing-pad support.
+# 21a. New AsmOp variants for invoke edge markers & landing-pad exception pointer capture.
+patch(
+    "src/support/common.h",
+    """    Trap,          Isb,           Nop,           A64Word,       ClearCache,""",
+    """    Trap,          Isb,           Nop,           A64Word,       ClearCache,
+    EhEdgeCheck,   EhExcPtr,""",
+)
+
+# 21b. Side-map EhEdge on IR::Function (sizeof(Inst)==64, sizeof(Block)==128, sizeof(Function)==504 untouched).
+patch(
+    "src/ir/ir.h",
+    """    ThinVec<u32> lines;
+    Vec<DebugVar> debug_vars;""",
+    """    ThinVec<u32> lines;
+    Vec<DebugVar> debug_vars;""",
+)
+patch(
+    "src/ir/ir.h",
+    """[[nodiscard]] inline bool has_musttail(const Function& f) {
+    return std::atomic_ref<bool>(musttail_marked).load(std::memory_order_relaxed) && musttail_of(f);
+}""",
+    """[[nodiscard]] inline bool has_musttail(const Function& f) {
+    return std::atomic_ref<bool>(musttail_marked).load(std::memory_order_relaxed) && musttail_of(f);
+}
+struct EhEdge {
+    Inst* call;
+    Block* landing;
+    u8 kind; // 0 = cleanup, 1 = catch_all, 2 = terminate
+};
+extern bool eh_edges_marked;
+[[nodiscard]] Vec<EhEdge>* eh_edges_of(const Function& f, bool make = false);
+void clear_eh_edges(const Function& f);
+void erase_eh_call(const Function& f, const Inst* c);
+[[nodiscard]] inline bool has_eh_edges(const Function& f) {
+    return std::atomic_ref<bool>(eh_edges_marked).load(std::memory_order_relaxed) && eh_edges_of(f);
+}
+[[nodiscard]] inline bool has_eh_call(const Function& f, const Inst* c) {
+    if (!has_eh_edges(f)) return false;
+    const Vec<EhEdge>* v = eh_edges_of(f);
+    if (!v) return false;
+    for (const EhEdge& e : *v)
+        if (e.call == c) return true;
+    return false;
+}""",
+)
+patch(
+    "src/ir/cfg.cpp",
+    """    return ((*musttail_lists)[&f] = std::make_unique<ThinVec<MustTail>>()).get();
+}""",
+    """    return ((*musttail_lists)[&f] = std::make_unique<ThinVec<MustTail>>()).get();
+}
+
+bool eh_edges_marked = false;
+static UnorderedMap<const Function*, Unique<Vec<EhEdge>>>* eh_edge_lists = nullptr;
+static Mutex eh_edge_mu;
+Vec<EhEdge>* eh_edges_of(const Function& f, bool make) {
+    std::lock_guard<Mutex> lock(eh_edge_mu);
+    if (!eh_edge_lists) {
+        if (!make) return nullptr;
+        eh_edge_lists = new UnorderedMap<const Function*, Unique<Vec<EhEdge>>>;
+    }
+    auto it = eh_edge_lists->find(&f);
+    if (it != eh_edge_lists->end()) return it->second.get();
+    if (!make) return nullptr;
+    std::atomic_ref<bool>(eh_edges_marked).store(true, std::memory_order_relaxed);
+    return ((*eh_edge_lists)[&f] = std::make_unique<Vec<EhEdge>>()).get();
+}
+void clear_eh_edges(const Function& f) {
+    std::lock_guard<Mutex> lock(eh_edge_mu);
+    if (eh_edge_lists) eh_edge_lists->erase(&f);
+}
+void erase_eh_call(const Function& f, const Inst* c) {
+    std::lock_guard<Mutex> lock(eh_edge_mu);
+    if (!eh_edge_lists) return;
+    auto it = eh_edge_lists->find(&f);
+    if (it == eh_edge_lists->end()) return;
+    Vec<EhEdge>& v = *it->second;
+    usize w = 0;
+    for (usize k = 0; k < v.size(); ++k)
+        if (v[k].call != c) v[w++] = v[k];
+    v.resize(w);
+    if (v.empty()) eh_edge_lists->erase(it);
+}""",
+)
+
+# 21c. Do not inline callees with EH edges; allow inlining 0-call leaf callees through invoke call sites.
+patch(
+    "src/ir/inline.cpp",
+    """static bool may_copy_body(const Function& g) {
+    return !(g.attrs & FnAttr::NoInline);
+}""",
+    """static bool is_eh_leaf(const Function& g) {
+    for (const Block* b : g.blocks)
+        for (const Inst* i : b->insts)
+            if (i->op == Op::Call) return false;
+    return true;
+}
+static bool may_copy_body(const Function& g) {
+    return !(g.attrs & FnAttr::NoInline) && !has_eh_edges(g);
+}""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """    if (call->ops.size() < g->params.size() || call->musttail) return false;""",
+    """    if (call->ops.size() < g->params.size() || call->musttail) return false;
+    if (caller && has_eh_call(*caller, call) && !is_eh_leaf(*g)) return false;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        if (find_call_hi(call)) return false;""",
+    """        if (find_call_hi(call)) return false;
+        if (has_eh_call(f_, call)) return false;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        if (Facts::on) [[unlikely]] Facts::inlined(f_, g, call);
+        if (splice && inline_straight(call)) return;""",
+    """        if (Facts::on) [[unlikely]] Facts::inlined(f_, g, call);
+        if (has_eh_call(f_, call)) {
+            erase_eh_call(f_, call);
+            Block* b = call->block;
+            Inst* term = b->terminator();
+            if (term && term->op == Op::CondBr && b->succs.size() == 2
+                && term->ops[0]->op == Op::Syscall && asm_kind(term->ops[0]) == AsmOp::EhEdgeCheck) {
+                Block* lp = b->succs[0];
+                Block* ok = b->succs[1];
+                if (lp->count_leading(Op::Phi) == 0) {
+                    Inst* chk = term->ops[0];
+                    term->op = Op::Br;
+                    term->ops.clear();
+                    b->succs = {ok};
+                    if (auto it = find(lp->preds, b); it != lp->preds.end()) lp->preds.erase(it);
+                    if (chk->block == b) b->erase_at(b->index_of(chk));
+                }
+            }
+        }
+        if (splice && inline_straight(call)) return;""",
+)
+patch(
+    "src/ir/jumpthread.cpp",
+    """            if (never_returns(i->callee)) break;""",
+    """            if (never_returns(i->callee) && !has_eh_call(f, i)) break;""",
+)
+patch(
+    "src/ir/jumpthread.cpp",
+    """                        if (never_returns(i->callee)) {
+                            ends = true;
+                            break;
+                        }""",
+    """                        if (never_returns(i->callee) && !has_eh_call(f, i)) {
+                            ends = true;
+                            break;
+                        }""",
+)
+patch(
+    "src/ir/pipeline.cpp",
+    """        if (!t || t->op != Op::CondBr || never[b->id] || b->succs[0] == b->succs[1]) continue;""",
+    """        if (!t || t->op != Op::CondBr || never[b->id] || b->succs[0] == b->succs[1]) continue;
+        if (t->ops[0]->op == Op::Syscall && asm_kind(t->ops[0]) == AsmOp::EhEdgeCheck) continue;""",
+)
+
+# 21d. Backend options: decouple unwind_tables from debug, add EhSite to FuncDebug, add allow_call_saves to RegAllocConfig.
+patch(
+    "src/backend/backend.h",
+    """    bool debug = false;
+    bool frame_pointer = false;""",
+    """    bool debug = false;
+    bool unwind_tables = false;
+    bool frame_pointer = false;""",
+)
+patch(
+    "src/backend/backend.h",
+    """    Vec<Pair<u8, i16>> saves;
+    Vec<i32> var_off;
+};""",
+    """    Vec<Pair<u8, i16>> saves;
+    struct EhSite {
+        u32 call_start;
+        u32 call_end;
+        u32 lp_offset;
+        u8 kind;
+    };
+    Vec<EhSite> eh_sites;
+    Vec<i32> var_off;
+};""",
+)
+patch(
+    "src/backend/backend.h",
+    """    bool debug = false;
+    bool symbols = false;""",
+    """    bool debug = false;
+    bool unwind_tables = false;
+    bool symbols = false;""",
+)
+patch(
+    "src/backend/regalloc.h",
+    """    bool own_slots = false;""",
+    """    bool own_slots = false;
+    bool allow_call_saves = true;""",
+)
+patch(
+    "src/backend/regalloc.cpp",
+    """        if (mark_savable(order)) {""",
+    """        if (cfg_.allow_call_saves && mark_savable(order)) {""",
+)
+patch(
+    "src/backend/funcalloc.h",
+    """        cfg.own_slots = f_.calls_setjmp;""",
+    """        cfg.own_slots = f_.calls_setjmp || has_eh_edges(f_);
+        cfg.allow_call_saves = !has_eh_edges(f_);""",
+)
+
+# 21e. x64/codegen.cpp: split dbg_ / cfi_, force FP when has_eh_, handle EhEdgeCheck/EhExcPtr,
+#      record & remap EhSites, fix stack_bytes CFI under omit_fp_, sort/dedup remapped lines & CFI.
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (link.debug) [[unlikely]] {
+            FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
+            d.func = f;
+            d.start = u32(base), d.entry = u32(base + fc.entry);
+            d.end = u32(base + fc.a.code.size());
+            for (auto& l : d.lines) l.first += u32(base);
+            for (CfiRow& r : d.cfi) r.at += u32(base);
+            link.funcs.push_back(std::move(d));
+        }""",
+    """        if (link.debug || link.unwind_tables) [[unlikely]] {
+            FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
+            d.func = f;
+            d.start = u32(base), d.entry = u32(base + fc.entry);
+            d.end = u32(base + fc.a.code.size());
+            for (auto& l : d.lines) l.first += u32(base);
+            for (CfiRow& r : d.cfi) r.at += u32(base);
+            for (auto& e : d.eh_sites) {
+                e.call_start += u32(base);
+                e.call_end += u32(base);
+                e.lp_offset += u32(base);
+            }
+            link.funcs.push_back(std::move(d));
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """          bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
+          dbg_(o.debug), pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {""",
+    """          bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)),
+          keep_fp_(o.frame_pointer || has_eh_edges(f)),
+          dbg_(o.debug), cfi_(o.debug || o.unwind_tables || has_eh_edges(f)), has_eh_(has_eh_edges(f)),
+          pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+        if (has_eh_) {
+            if (const Vec<EhEdge>* ee = eh_edges_of(f)) {
+                for (usize k = 0; k < ee->size(); ++k)
+                    eh_edge_idx_.emplace((*ee)[k].call, k);
+            }
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    void run() {
+        if (dbg_) [[unlikely]] out_.dbg = std::make_unique<FuncDebug>();""",
+    """    void run() {
+        if (cfi_ || dbg_) [[unlikely]] out_.dbg = std::make_unique<FuncDebug>();""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (dbg_) [[unlikely]] cfi_saves();""",
+    """        if (cfi_) [[unlikely]] cfi_saves();""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    bool dbg_;
+    bool pie_;""",
+    """    bool dbg_;
+    bool cfi_;
+    bool has_eh_;
+    struct PendingEhSite {
+        u32 call_start;
+        u32 call_end;
+        Block* lp;
+        u8 kind;
+    };
+    UnorderedMap<const Inst*, usize> eh_edge_idx_;
+    Vec<PendingEhSite> pending_eh_sites_;
+    bool pie_;""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """            if (dbg_) [[unlikely]]
+                cfi_frame(wrap_ ? !wrap_roots_[b->id] && (framed_blocks_[b->id] || restore_at_[b->id]) : true);""",
+    """            if (cfi_) [[unlikely]]
+                cfi_frame(wrap_ ? !wrap_roots_[b->id] && (framed_blocks_[b->id] || restore_at_[b->id]) : true);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """            const bool plain = !opt_ && !dbg_ && seg_at_.empty() && !any_def_slot_;""",
+    """            const bool plain = !opt_ && !dbg_ && !cfi_ && seg_at_.empty() && !any_def_slot_;""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        for (const TableFix& tf : table_fix_) {
+            i64 to = i64(block_pos_[jump_target_[tf.target->id]->id]);
+            if (pie_) a_.patch64(tf.at, u64(to - i64(tf.base)));
+            else out_.abs.push_back({u32(tf.at), -1, to, false, false, false, false, true});
+        }
+    }""",
+    """        for (const TableFix& tf : table_fix_) {
+            i64 to = i64(block_pos_[jump_target_[tf.target->id]->id]);
+            if (pie_) a_.patch64(tf.at, u64(to - i64(tf.base)));
+            else out_.abs.push_back({u32(tf.at), -1, to, false, false, false, false, true});
+        }
+        if (has_eh_ && out_.dbg && !pending_eh_sites_.empty()) {
+            out_.dbg->eh_sites.reserve(pending_eh_sites_.size());
+            for (const PendingEhSite& pe : pending_eh_sites_) {
+                u32 lp_off = u32(block_pos_[jump_target_[pe.lp->id]->id]);
+                out_.dbg->eh_sites.push_back({pe.call_start, pe.call_end, lp_off, pe.kind});
+            }
+            std::sort(out_.dbg->eh_sites.begin(), out_.dbg->eh_sites.end(),
+                      [](const FuncDebug::EhSite& a, const FuncDebug::EhSite& b) { return a.call_start < b.call_start; });
+        }
+    }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (dbg_) [[unlikely]] {
+            cursor = 0;
+            for (auto& l : out_.dbg->lines) l.first = u32(map(l.first));
+            cursor = 0;
+            for (CfiRow& r : out_.dbg->cfi) r.at = u32(map(r.at));
+            cursor = 0;
+        }""",
+    """        if ((dbg_ || cfi_) && out_.dbg) [[unlikely]] {
+            if (dbg_ && !out_.dbg->lines.empty()) {
+                cursor = 0;
+                for (auto& l : out_.dbg->lines) l.first = u32(map(l.first));
+                std::stable_sort(out_.dbg->lines.begin(), out_.dbg->lines.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+                usize w = 0;
+                for (usize k = 0; k < out_.dbg->lines.size(); ++k) {
+                    if (w > 0 && out_.dbg->lines[w - 1].first == out_.dbg->lines[k].first)
+                        out_.dbg->lines[w - 1] = out_.dbg->lines[k];
+                    else
+                        out_.dbg->lines[w++] = out_.dbg->lines[k];
+                }
+                out_.dbg->lines.resize(w);
+            }
+            if (cfi_ && !out_.dbg->cfi.empty()) {
+                cursor = 0;
+                for (CfiRow& r : out_.dbg->cfi) r.at = u32(map(r.at));
+                std::stable_sort(out_.dbg->cfi.begin(), out_.dbg->cfi.end(),
+                                 [](const CfiRow& a, const CfiRow& b) { return a.at < b.at; });
+                usize w = 0;
+                for (usize k = 0; k < out_.dbg->cfi.size(); ++k) {
+                    if (w > 0 && out_.dbg->cfi[w - 1].at == out_.dbg->cfi[k].at)
+                        out_.dbg->cfi[w - 1] = out_.dbg->cfi[k];
+                    else
+                        out_.dbg->cfi[w++] = out_.dbg->cfi[k];
+                }
+                out_.dbg->cfi.resize(w);
+            }
+            if (has_eh_ && !pending_eh_sites_.empty()) {
+                out_.dbg->eh_sites.reserve(pending_eh_sites_.size());
+                for (const PendingEhSite& pe : pending_eh_sites_) {
+                    cursor = 0;
+                    u32 m_cs = u32(map(pe.call_start));
+                    cursor = 0;
+                    u32 m_ce = u32(map(pe.call_end));
+                    u32 m_lp = u32(new_label[label_of[jump_target_[pe.lp->id]->id]]);
+                    out_.dbg->eh_sites.push_back({m_cs, m_ce, m_lp, pe.kind});
+                }
+                std::sort(out_.dbg->eh_sites.begin(), out_.dbg->eh_sites.end(),
+                          [](const FuncDebug::EhSite& a, const FuncDebug::EhSite& b) { return a.call_start < b.call_start; });
+            }
+            cursor = 0;
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    void cond_branch(Inst* br, Block* next) {
+        branch_from_ = br->block;
+        Block* t = br->block->succs[0];
+        Block* f = br->block->succs[1];
+        Inst* c = br->ops[0];""",
+    """    void cond_branch(Inst* br, Block* next) {
+        branch_from_ = br->block;
+        Block* t = br->block->succs[0];
+        Block* f = br->block->succs[1];
+        Inst* c = br->ops[0];
+        if (c->op == Op::Syscall && asm_kind(c) == AsmOp::EhEdgeCheck) {
+            jump_to(f, next);
+            return;
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """            a_.push(RBP);
+            if (dbg_) [[unlikely]] cfi(dw_rsp, 16, 1);
+            a_.mov_rr(RBP, RSP, true);
+            if (dbg_) [[unlikely]] cfi(dw_rbp, 16, 1);
+        }
+        for (usize k = 0; k < saved_regs_.size(); ++k) {
+            a_.push(saved_regs_[k]);
+            if (dbg_) [[unlikely]] cfi_saved(k + 1, 0);
+        }
+        grow_frame(i32(frame_size_));
+        if (ssp_) {
+            a_.rm({0x8B}, R11, tcb_canary, true, false, tcb_prefix);
+            a_.mov_mr(frame_mem(canary_off_), R11, 8);
+        }
+        if (dbg_) [[unlikely]] cfi_frame(true);""",
+    """            a_.push(RBP);
+            if (cfi_) [[unlikely]] cfi(dw_rsp, 16, 1);
+            a_.mov_rr(RBP, RSP, true);
+            if (cfi_) [[unlikely]] cfi(dw_rbp, 16, 1);
+        }
+        for (usize k = 0; k < saved_regs_.size(); ++k) {
+            a_.push(saved_regs_[k]);
+            if (cfi_) [[unlikely]] cfi_saved(k + 1, 0);
+        }
+        grow_frame(i32(frame_size_));
+        if (ssp_) {
+            a_.rm({0x8B}, R11, tcb_canary, true, false, tcb_prefix);
+            a_.mov_mr(frame_mem(canary_off_), R11, 8);
+        }
+        if (cfi_) [[unlikely]] cfi_frame(true);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        a_.ret();
+        if (dbg_) [[unlikely]] cfi_frame(framed_);""",
+    """        a_.ret();
+        if (cfi_) [[unlikely]] cfi_frame(framed_);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        a_.pop(RBP);
+        if (dbg_) [[unlikely]] cfi(dw_rsp, 8, 0);""",
+    """        a_.pop(RBP);
+        if (cfi_) [[unlikely]] cfi(dw_rsp, 8, 0);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (frame_size_) a_.alu_ri(Alu::Add, RSP, i32(frame_size_), true);
+        if (dbg_) [[unlikely]] cfi_saved(saved_regs_.size(), 0);
+        pop_saved();
+    }
+    void pop_saved() {
+        for (usize k = saved_regs_.size(); k-- > 0;) {
+            a_.pop(saved_regs_[k]);
+            if (dbg_) [[unlikely]] cfi_saved(k, 0);
+        }""",
+    """        if (frame_size_) a_.alu_ri(Alu::Add, RSP, i32(frame_size_), true);
+        if (cfi_) [[unlikely]] cfi_saved(saved_regs_.size(), 0);
+        pop_saved();
+    }
+    void pop_saved() {
+        for (usize k = saved_regs_.size(); k-- > 0;) {
+            a_.pop(saved_regs_[k]);
+            if (cfi_) [[unlikely]] cfi_saved(k, 0);
+        }""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        if (f_.decl_line) out_.dbg->lines.push_back({0, f_.decl_line}), last_line_ = f_.decl_line;""",
+    """        if (dbg_ && f_.decl_line) out_.dbg->lines.push_back({0, f_.decl_line}), last_line_ = f_.decl_line;""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """            case AsmOp::Trap: a_.ud2(); return;""",
+    """            case AsmOp::Trap: a_.ud2(); return;
+            case AsmOp::EhEdgeCheck:
+            case AsmOp::EhExcPtr: return;""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """        return k == AsmOp::AtomicLoad || k == AsmOp::AtomicStore || k == AsmOp::AtomicXadd || k == AsmOp::AtomicXchg
+            || (i->ops.empty() && ((k >= AsmOp::Pause && k <= AsmOp::Sfence) || k == AsmOp::Barrier));""",
+    """        return k == AsmOp::AtomicLoad || k == AsmOp::AtomicStore || k == AsmOp::AtomicXadd || k == AsmOp::AtomicXchg
+            || k == AsmOp::EhEdgeCheck || k == AsmOp::EhExcPtr
+            || (i->ops.empty() && ((k >= AsmOp::Pause && k <= AsmOp::Sfence) || k == AsmOp::Barrier));""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    void plain_atomic_access(Inst* i) {
+        if (fence_bytes(asm_kind(i))) {""",
+    """    void plain_atomic_access(Inst* i) {
+        if (asm_kind(i) == AsmOp::EhEdgeCheck) return;
+        if (asm_kind(i) == AsmOp::EhExcPtr) {
+            if (loc_[i->id] != no_loc) {
+                Reg d = dest(i, STmp);
+                if (d != RAX) a_.mov_rr(d, RAX, true);
+                finish(i, d);
+            }
+            return;
+        }
+        if (fence_bytes(asm_kind(i))) {""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """                    a_.byte(0x41), a_.byte(0xFF), a_.byte(0xD2); // call r10
+                    if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);""",
+    """                    if (cfi_ && omit_fp_ && stack_bytes) [[unlikely]]
+                        cfi_saved(saved_regs_.size(), i32(frame_size_) + stack_bytes);
+                    u32 eh_cs = u32(a_.here());
+                    a_.byte(0x41), a_.byte(0xFF), a_.byte(0xD2); // call r10
+                    u32 eh_ce = u32(a_.here());
+                    if (has_eh_) {
+                        if (auto eit = eh_edge_idx_.find(i); eit != eh_edge_idx_.end()) {
+                            if (const Vec<EhEdge>* ee = eh_edges_of(f_)) {
+                                const auto& ed = (*ee)[eit->second];
+                                Block* live_lp = nullptr;
+                                if (i->block && i->block->succs.size() == 2) {
+                                    Inst* term = i->block->terminator();
+                                    if (term && term->op == Op::CondBr && term->ops[0]->op == Op::Syscall
+                                        && asm_kind(term->ops[0]) == AsmOp::EhEdgeCheck) {
+                                        live_lp = i->block->succs[0];
+                                    }
+                                }
+                                if (!live_lp && ed.landing && usize(ed.landing->id) < f_.blocks.size()
+                                    && f_.blocks[usize(ed.landing->id)] == ed.landing) {
+                                    live_lp = ed.landing;
+                                }
+                                if (live_lp) pending_eh_sites_.push_back({eh_cs, eh_ce, live_lp, ed.kind});
+                            }
+                        }
+                    }
+                    if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
+                    if (cfi_ && omit_fp_ && stack_bytes) [[unlikely]] cfi_frame(framed_);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """                        dispatch(4, id, i->callee);
+                        if (dbg_) [[unlikely]] cfi_frame(framed_);
+                        return;
+                    }
+                    out_.calls.push_back({a_.jmp(), i->callee});
+                    if (dbg_) [[unlikely]] cfi_frame(framed_);""",
+    """                        dispatch(4, id, i->callee);
+                        if (cfi_) [[unlikely]] cfi_frame(framed_);
+                        return;
+                    }
+                    out_.calls.push_back({a_.jmp(), i->callee});
+                    if (cfi_) [[unlikely]] cfi_frame(framed_);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """                } else {
+                    if (mod_.object_mode && i->callee && i->callee->undefined && i->callee->is_variadic) a_.mov_r_i32(RAX, u32(fi));
+                    out_.calls.push_back({a_.call(), i->callee});
+                }
+                if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);""",
+    """                } else {
+                    if (cfi_ && omit_fp_ && stack_bytes) [[unlikely]]
+                        cfi_saved(saved_regs_.size(), i32(frame_size_) + stack_bytes);
+                    if (mod_.object_mode && i->callee && i->callee->undefined && i->callee->is_variadic) a_.mov_r_i32(RAX, u32(fi));
+                    u32 eh_cs = u32(a_.here());
+                    out_.calls.push_back({a_.call(), i->callee});
+                    u32 eh_ce = u32(a_.here());
+                    if (has_eh_) {
+                        if (auto eit = eh_edge_idx_.find(i); eit != eh_edge_idx_.end()) {
+                            if (const Vec<EhEdge>* ee = eh_edges_of(f_)) {
+                                const auto& ed = (*ee)[eit->second];
+                                Block* live_lp = nullptr;
+                                if (i->block && i->block->succs.size() == 2) {
+                                    Inst* term = i->block->terminator();
+                                    if (term && term->op == Op::CondBr && term->ops[0]->op == Op::Syscall
+                                        && asm_kind(term->ops[0]) == AsmOp::EhEdgeCheck) {
+                                        live_lp = i->block->succs[0];
+                                    }
+                                }
+                                if (!live_lp && ed.landing && usize(ed.landing->id) < f_.blocks.size()
+                                    && f_.blocks[usize(ed.landing->id)] == ed.landing) {
+                                    live_lp = ed.landing;
+                                }
+                                if (live_lp) pending_eh_sites_.push_back({eh_cs, eh_ce, live_lp, ed.kind});
+                            }
+                        }
+                    }
+                }
+                if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
+                if (cfi_ && omit_fp_ && stack_bytes) [[unlikely]] cfi_frame(framed_);""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    if (!opts_.debug && !opts_.symbols)
+        out.code_hash = std::hash<StringView>{}({reinterpret_cast<const char*>(out.a.code.data()), out.a.code.size()});""",
+    """    if (!opts_.debug && !opts_.unwind_tables && !opts_.symbols)
+        out.code_hash = std::hash<StringView>{}({reinterpret_cast<const char*>(out.a.code.data()), out.a.code.size()});""",
+)
+patch(
+    "src/arch/x64/codegen.cpp",
+    """    img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
+    img.link.symbols = opts_.symbols;
+    for (Function* f : m.funcs) {""",
+    """    img.link.debug = opts_.debug, img.link.unwind_tables = opts_.unwind_tables, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
+    img.link.symbols = opts_.symbols;
+    for (Function* f : m.funcs) {""",
+)
+
 print("All FTLC object-mode backend patches applied cleanly!")

@@ -30,10 +30,11 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::mono::{CodegenUnit, MonoItem};
 use rustc_middle::ty::{Instance, TyCtxt, Unnormalized};
-use rustc_session::config::{EntryFnType, OptLevel};
+use rustc_session::config::{DebugInfo, EntryFnType, OptLevel};
 use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{Symbol, DUMMY_SP};
+use rustc_target::spec::PanicStrategy;
 use std::any::Any;
 use std::path::PathBuf;
 
@@ -116,13 +117,28 @@ impl CodegenBackend for FtlcCodegenBackend {
             && !dump_ir;
         let cpu = self.target_cpu(tcx.sess);
         let enable_avx2 = cpu != "x86-64";
+        let emit_debug_lines = !matches!(tcx.sess.opts.debuginfo, DebugInfo::None);
+        let unwind_enabled = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
+        let emit_unwind_tables = unwind_enabled
+            || tcx.sess.opts.cg.force_unwind_tables == Some(true)
+            || emit_debug_lines;
+        let personality_sym: Option<String> = if unwind_enabled {
+            Some(
+                tcx.lang_items()
+                    .eh_personality()
+                    .map(|def_id| tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_string())
+                    .unwrap_or_else(|| "rust_eh_personality".to_string()),
+            )
+        } else {
+            None
+        };
 
         // Lower MIR -> FTLC IR on rustc's main thread (self-hosted `0 %fs:` libftlc_backend.so).
         let lower_items = |items: Vec<(MonoItem<'tcx>, u8, bool)>,
                            entry_cgu: Option<&CodegenUnit<'tcx>>,
                            force_entry: bool|
          -> CodegenCx<'tcx> {
-            let mut cx = CodegenCx::new(tcx);
+            let mut cx = CodegenCx::new(tcx, emit_debug_lines, unwind_enabled);
             if enable_avx2 {
                 cx.ftlc.set_isa(true, true, true);
                 cx.has_avx2 = true;
@@ -130,6 +146,11 @@ impl CodegenBackend for FtlcCodegenBackend {
                 cx.ftlc.set_isa(false, false, false);
                 cx.has_avx2 = false;
             }
+            cx.ftlc.set_debug_options(
+                emit_debug_lines,
+                emit_unwind_tables,
+                personality_sym.as_deref(),
+            );
 
             // Pass 1: declare all defined functions first so static initializers referencing
             // local functions resolve to the defined FtlcFn rather than an extern stub.
@@ -188,9 +209,10 @@ impl CodegenBackend for FtlcCodegenBackend {
                              force_entry: bool|
          -> CompiledModule {
             let mut cx = lower_items(items, entry_cgu, force_entry);
+            let debug_meta = cx.take_debug_meta();
             let elf_bytes = cx
                 .ftlc
-                .compile_to_elf_object(opt_level)
+                .compile_to_elf_object(opt_level, debug_meta.as_ref())
                 .unwrap_or_else(|e| panic!("FTLC compile failed for CGU {cgu_name}: {e}"));
 
             let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
@@ -242,10 +264,10 @@ impl CodegenBackend for FtlcCodegenBackend {
         } else if use_fork_pool {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
-                let mut active: Vec<(String, PathBuf, ftlc_sys::ForkedCguJob)> = Vec::new();
-                let finish_one = |(name, obj_path, job): (String, PathBuf, ftlc_sys::ForkedCguJob)| -> CompiledModule {
+                let mut active: Vec<(String, PathBuf, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)> = Vec::new();
+                let finish_one = |(name, obj_path, job, debug_meta): (String, PathBuf, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)| -> CompiledModule {
                     let elf_bytes = job
-                        .finish()
+                        .finish(debug_meta.as_ref())
                         .unwrap_or_else(|e| panic!("FTLC worker failed for CGU {name}: {e}"));
                     std::fs::write(&obj_path, &elf_bytes)
                         .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
@@ -263,16 +285,17 @@ impl CodegenBackend for FtlcCodegenBackend {
                         .collect();
                     let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
                     let tmp_path = obj_path.with_extension("ftlc_tmp");
-                    let cx = lower_items(items, Some(cgu), false);
+                    let mut cx = lower_items(items, Some(cgu), false);
+                    let debug_meta = cx.take_debug_meta();
                     let job = cx
                         .ftlc
                         .spawn_forked_compile(opt_level, tmp_path)
                         .unwrap_or_else(|e| panic!("FTLC fork failed for CGU {cgu_name}: {e}"));
-                    active.push((cgu_name, obj_path, job));
+                    active.push((cgu_name, obj_path, job, debug_meta));
                     while active.len() >= max_cgu_workers {
                         let done_idx = active
                             .iter_mut()
-                            .position(|(_, _, j)| j.try_reap());
+                            .position(|(_, _, j, _)| j.try_reap());
                         if let Some(idx) = done_idx {
                             compiled_modules.push(finish_one(active.remove(idx)));
                         } else {
