@@ -19,7 +19,7 @@ flowchart LR
 ## 1. Shipped Baseline (`v0.1.0` → `v0.4.0`)
 
 - **Latest release candidate:** **`v0.4.0`** (prior release: [`v0.3.2`](https://github.com/SuperBadLabs/rustc_codegen_ftlc/releases/tag/v0.3.2), commit `b2248c0` on `main`, CI `52767024163` ✅, Release `52791171074` ✅).
-- **Self-contained backend:** `libftlc_backend.so` (`4.0 MB`, `DT_NEEDED == 0`, `%fs: == 0`), built from upstream `rysana-os/ftlc 0.5.5` + `patches/apply_backend_patch.py` (Patches #1–#21).
+- **Self-contained backend:** `libftlc_backend.so` (`4.0 MB`, `DT_NEEDED == 0`, `%fs: == 0`), built from upstream `rysana-os/ftlc 0.5.7` + `patches/apply_backend_patch.py` (Patches #1–#21).
 
 | Version | Key Deliverables | Headline Verified Metric |
 |---|---|---|
@@ -52,7 +52,7 @@ Every change in `v0.4.0`, `v0.5.0`, and beyond must preserve:
 
 **Goal:** Eliminate the biggest remaining ergonomics gap in `v0.3.2` (`-C panic=abort`, `-Z panic-abort-tests`, and missing source line numbers in backtraces/profilers) so stock `cargo test`, `#[should_panic]`, `std::panic::catch_unwind`, doctests, and `RUST_BACKTRACE=1` work out of the box.
 
-FTLC `0.5.5`'s `src/arch/x64/codegen.cpp` **already computes `out_.dbg` (`FuncDebug`)** with callee-saved register DWARF IDs, stack frame offsets, and instruction line records.
+FTLC `0.5.7`'s `src/arch/x64/codegen.cpp` **already computes `out_.dbg` (`FuncDebug`)** with callee-saved register DWARF IDs, stack frame offsets, and instruction line records.
 
 ### Phase 4A: DWARF Line Tables (`-C debuginfo=line-tables-only` / `1` / `2`)
 - **Files to touch:**
@@ -105,7 +105,7 @@ FTLC `0.5.5`'s `src/arch/x64/codegen.cpp` **already computes `out_.dbg` (`FuncDe
 
 ## 4. `v0.5.0` — Multi-Architecture: `aarch64-unknown-linux-gnu` & `aarch64-apple-darwin` (Apple Silicon macOS)
 
-**Goal:** Run `rustc_codegen_ftlc` natively on **Apple Silicon macOS** and **Linux ARM64** (Graviton/Ampere) with native NEON acceleration, building on FTLC `0.5.5`'s existing ARM64 backend (`src/arch/a64/codegen.cpp`, `src/arch/a64/a64_asm.h`, `src/ir/neon_vops.h`).
+**Goal:** Run `rustc_codegen_ftlc` natively on **Apple Silicon macOS** and **Linux ARM64** (Graviton/Ampere) with native NEON acceleration, building on FTLC `0.5.7`'s existing ARM64 backend (`src/arch/a64/codegen.cpp`, `src/arch/a64/a64_asm.h`, `src/ir/neon_vops.h`).
 
 ### Phase 5A: FTLC `arch/a64` Object-Mode Patch & Dual-Arch C API
 - **Files to touch:**

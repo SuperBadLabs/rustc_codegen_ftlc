@@ -1,4 +1,4 @@
-// Standalone unity build of FTLC 0.5.5 IR optimizer + x86-64 codegen + C API
+// Standalone unity build of FTLC 0.5.7 IR optimizer + x86-64 codegen + C API
 // Zero C++ frontend, zero parser, zero libimage, zero rtmemo bloat.
 
 #include "targets.h"
@@ -59,6 +59,9 @@ namespace Ftl::Backend {
 FuncCodeCache* func_code_cache = nullptr;
 StartFixups start_fixups(const LinkImage&, const IR::Module&) {
     return {};
+}
+usize text_start(const LinkImage&) {
+    return 0;
 }
 void write_executable(const char*, LinkImage&, IR::Module&) {
     std::abort();

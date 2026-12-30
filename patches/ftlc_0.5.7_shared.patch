@@ -1,8 +1,8 @@
 diff --git a/src/arch/x64/codegen.cpp b/src/arch/x64/codegen.cpp
-index df71018..6a01094 100644
+index 71ca26b..bff15a6 100644
 --- a/src/arch/x64/codegen.cpp
 +++ b/src/arch/x64/codegen.cpp
-@@ -8438,6 +8438,7 @@ void Executable::begin(IR::Module& m) {
+@@ -8485,6 +8485,7 @@ void Executable::begin(IR::Module& m) {
      s_->img.optimize = opts_.optimize && !m.optimize_size;
      s_->img.link.tcb = add_tcb_global(m);
      s_->img.link.pie = opts_.pie;
@@ -10,7 +10,7 @@ index df71018..6a01094 100644
      if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
      s_->memo_calls.clear();
      if (memo_on)
-@@ -9096,7 +9097,7 @@ bool Executable::memo(IR::Function& f, int level) {
+@@ -9158,7 +9159,7 @@ bool Executable::memo(IR::Function& f, int level) {
      FuncCodeCache* cc = func_code_cache;
      if (level <= 0) cc = nullptr;
      bool disk = fm && !fm->disk.empty(), all = disk || cc;
@@ -19,7 +19,7 @@ index df71018..6a01094 100644
          || (!f.c_runtime && (!all || has_musttail(f))) || f.profiled || !f.local_consts.empty() || f.naked_asm
          || (m_->asm_fixes && m_->asm_fixes->contains(&f)))
          return false;
-@@ -9351,7 +9352,7 @@ void Executable::write(const char* path) {
+@@ -9413,7 +9414,7 @@ void Executable::write(const char* path) {
      img.a.code.reserve(code);
      prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
      img.link.relocs.reserve(relocs);
@@ -28,7 +28,7 @@ index df71018..6a01094 100644
      img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
      img.link.symbols = opts_.symbols;
      if (opts_.debug) {
-@@ -9374,7 +9375,7 @@ void Executable::write(const char* path) {
+@@ -9436,7 +9437,7 @@ void Executable::write(const char* path) {
  #if defined(FTL_OS_WINDOWS)
      append_host_thunks(img, m);
  #endif
@@ -38,7 +38,7 @@ index df71018..6a01094 100644
      write_executable(path, img.link, m);
  }
 diff --git a/src/backend/backend.h b/src/backend/backend.h
-index 7fd1a38..b9a2699 100644
+index c87b002..65b519b 100644
 --- a/src/backend/backend.h
 +++ b/src/backend/backend.h
 @@ -13,6 +13,7 @@ struct CodegenOptions {
@@ -49,7 +49,7 @@ index 7fd1a38..b9a2699 100644
      u64 isa = 0;
      bool debug = false;
      bool frame_pointer = false;
-@@ -147,6 +148,7 @@ struct LinkImage {
+@@ -148,6 +149,7 @@ struct LinkImage {
      bool symbols = false;
      bool cxx = true;
      bool pie = false;
@@ -58,7 +58,7 @@ index 7fd1a38..b9a2699 100644
      Vec<FuncDebug> funcs;
  #if defined(FTL_OS_WINDOWS)
 diff --git a/src/driver/main.cpp b/src/driver/main.cpp
-index c6a38e3..238b13a 100644
+index 85b5aec..a70ba46 100644
 --- a/src/driver/main.cpp
 +++ b/src/driver/main.cpp
 @@ -223,6 +223,7 @@ struct LinkFlags {
@@ -69,16 +69,16 @@ index c6a38e3..238b13a 100644
  };
  
  struct Options {
-@@ -983,7 +984,7 @@ Options parse_args(int argc, char** argv) {
+@@ -984,7 +985,7 @@ Options parse_args(int argc, char** argv) {
                  if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true;
                  if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
                  if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable")
 -                    option_error("'%s': FTLC does not support shared libraries (it writes static executables)", a.c_str());
 +                    o.link.shared = true, o.link.pie = true, o.reactor = true;
-                 if (e == v && e < a.size() && (flag == "-l" || flag == "-L" || flag == "-z")) v = e + 1, e = min(a.find(',', v), a.size());
-                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
-                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
-@@ -1234,8 +1235,7 @@ Options parse_args(int argc, char** argv) {
+                 if (Ftl::target_os_windows && (stack_size || flag == "--stack" || flag.starts_with("--stack="))) {
+                     String n(stack_size ? flag : flag.substr(min<usize>(8, flag.size())));
+                     stack_size = flag == "--stack";
+@@ -1248,8 +1249,7 @@ Options parse_args(int argc, char** argv) {
          else if (a == "--param" && i + 1 < argc) ++i;
          else if (a.starts_with("--param=")) continue;
          else if (a == "-shared")
@@ -88,7 +88,7 @@ index c6a38e3..238b13a 100644
          else if (a == "-pg" || a == "--coverage")
              option_error("'%s': FTLC does not support profiling or coverage",
                         a.c_str());
-@@ -3380,7 +3380,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+@@ -3403,7 +3403,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
              prog.host_names[*it][2] = interner().intern(name) + 1;
              if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
          }
@@ -98,7 +98,7 @@ index c6a38e3..238b13a 100644
          link_again(prog, {}, "main");
          fatal("undefined reference to 'main'");
      }
-@@ -3467,6 +3468,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+@@ -3490,6 +3491,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
  
      mod.avx2 = (opt.isa & Avx2) != 0;
      mod.reactor = opt.reactor;
@@ -108,7 +108,7 @@ index c6a38e3..238b13a 100644
      mod.strip = opt.strip;
      mod.max_memory = opt.max_memory;
      mod.null_checks = !opt.link.delete_null_checks || (Ftl::sanitize.checks & Ftl::SanNull);
-@@ -3484,13 +3488,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
+@@ -3507,13 +3511,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
      co.stack_protector = Ftl::stack_protector;
      co.frame_pointer = opt.link.frame_pointer;
      co.pie = opt.link.pie;
@@ -125,10 +125,10 @@ index c6a38e3..238b13a 100644
          exe.copies = true;
  #endif
 diff --git a/src/ir/inline.cpp b/src/ir/inline.cpp
-index 3f12fd7..3727393 100644
+index 18035a2..8e9d051 100644
 --- a/src/ir/inline.cpp
 +++ b/src/ir/inline.cpp
-@@ -2931,6 +2931,8 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const
+@@ -2968,6 +2968,8 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const
          work.push_back(g);
      };
      for (const auto& [w, name] : m.host_exports) visit(w);
@@ -151,10 +151,10 @@ index 72c9d0f..b2d8dd4 100644
      u64 max_memory = 0;
      UnorderedMap<const Function*, Pair<String, String>> host_imports;
 diff --git a/src/ir/lower.cpp b/src/ir/lower.cpp
-index 5219d73..d5567e9 100644
+index 2e10416..d08da60 100644
 --- a/src/ir/lower.cpp
 +++ b/src/ir/lower.cpp
-@@ -471,6 +471,9 @@ class Lowerer {
+@@ -473,6 +473,9 @@ class Lowerer {
          lower_host_names(prog, mod,
                           [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
  #endif
@@ -165,10 +165,10 @@ index 5219d73..d5567e9 100644
              for (usize k = 0; k < mod.strings.size(); ++k)
                  if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
 diff --git a/src/ir/pipeline.cpp b/src/ir/pipeline.cpp
-index 80c53b7..0402fd5 100644
+index aafbb23..675b655 100644
 --- a/src/ir/pipeline.cpp
 +++ b/src/ir/pipeline.cpp
-@@ -1116,9 +1116,11 @@ void optimize(Module& m, int level, FunctionSink* sink) {
+@@ -1119,9 +1119,11 @@ void optimize(Module& m, int level, FunctionSink* sink) {
          mark_allocators();
          fold_unwritten_globals(m);
      }
@@ -184,20 +184,20 @@ index 80c53b7..0402fd5 100644
          for (Function* f : m.funcs) f->reg_ret = false;
      if (level >= 2) compute_no_capture(m);
 diff --git a/src/os/linux/elf.cpp b/src/os/linux/elf.cpp
-index 5bc5b1e..9affccc 100644
+index a77eaec..26852ae 100644
 --- a/src/os/linux/elf.cpp
 +++ b/src/os/linux/elf.cpp
-@@ -224,7 +224,8 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
+@@ -229,7 +229,8 @@ usize text_start(const LinkImage& img) {
  void write_executable(const char* path, LinkImage& img, IR::Module& m) {
      const u64 image_base = img.pie ? 0 : fixed_image_base;
      const StartFixups need = start_fixups(img, m);
--    const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
+-    [[maybe_unused]] const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
 +    const bool has_dynamic = need.relocates() || img.shared;
-+    const u16 headers = u16(4 + (img.pie && !img.shared) + has_dynamic + 2 * need.relro);
-     usize text_align = max<usize>(img.code_align, 16);
-     usize text_off = target_os_windows ? page : (64 + headers * 56 + text_align - 1) & ~(text_align - 1);
++    [[maybe_unused]] const u16 headers = u16(4 + (img.pie && !img.shared) + has_dynamic + 2 * need.relro);
+     usize text_off = text_start(img);
      usize text_end = text_off + img.code_size;
-@@ -324,23 +325,71 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+     const u64 segment_align = img.pie ? need.image_align() : page;
+@@ -328,23 +329,71 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
      const bool syms = img.debug || img.symbols || debug_env().syms != nullptr;
      Relative relative;
      u64 relr_addr = 0, rela_addr = 0, dynamic_addr = 0;
@@ -283,7 +283,7 @@ index 5bc5b1e..9affccc 100644
          data.resize(data.size() + (dynamic_addr + dynamic_size - relr_addr), 0);
      }
      usize bss = data.size();
-@@ -369,7 +418,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+@@ -373,7 +422,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
              std::memcpy(image_at(glob_addr[i]), info, 40);
              break;
          }
@@ -292,7 +292,7 @@ index 5bc5b1e..9affccc 100644
          auto put = [&, to = image_at(relr_addr)](auto... v) mutable { ((std::memcpy(to, &v, 8), to += 8), ...); };
          for (u64 v : relative.relr) put(v);
          for (u64 at : relative.rela) {
-@@ -377,15 +426,42 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+@@ -381,15 +430,42 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
              std::memcpy(&v, image_at(at), 8);
              put(at, u64{arch_info.arch == Arch::A64 ? 1027u : 8u}, v);
          }
@@ -342,7 +342,7 @@ index 5bc5b1e..9affccc 100644
      }
      static_assert(std::endian::native == std::endian::little, "patch32 stores the word's host bytes");
      auto patch32 = [&](u32 at, u32 v) { std::memcpy(img.code + at, &v, 4); };
-@@ -532,7 +608,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+@@ -536,7 +612,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
      auto put = [&](usize at, auto... v) { ((std::memcpy(&out[at], &v, sizeof v), at += sizeof v), ...); };
      const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
      std::memcpy(out.data(), ident, 16);
@@ -351,7 +351,7 @@ index 5bc5b1e..9affccc 100644
      put(52, u16{64}, u16{56}, headers);
      constexpr u32 pt_load = 1, pt_dynamic = 2, pt_phdr = 6, pt_gnu_stack = 0x6474e551, pt_gnu_relro = 0x6474e552,
                    pf_x = 1, pf_w = 2, pf_r = 4;
-@@ -541,7 +617,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+@@ -545,7 +621,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
          put(ph, type, flags, off, addr, addr, file_size, mem_size, align);
          ph += 56;
      };
@@ -361,7 +361,7 @@ index 5bc5b1e..9affccc 100644
      segment(pt_load, pf_r, ro_off, ro_addr, ro.size(), ro.size(), segment_align);
      if (!relro.empty()) segment(pt_load, pf_r | pf_w, relro_off, relro_addr, relro.size(), relro.size(), segment_align);
 diff --git a/src/rt/runtime/malloc.c b/src/rt/runtime/malloc.c
-index b132943..d028b90 100644
+index 18ad3ee..fb1ec1c 100644
 --- a/src/rt/runtime/malloc.c
 +++ b/src/rt/runtime/malloc.c
 @@ -9,6 +9,10 @@ __thread long __ftl_mem_live;
@@ -375,7 +375,7 @@ index b132943..d028b90 100644
  __attribute__((noinline, noreturn, cold)) void __ftl_heap_die(const char* m, long n) {
    __builtin_syscall(__FTL_NR_write, 2, (long)m, n);
    void abort(void);
-@@ -520,7 +524,7 @@ __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
+@@ -546,7 +550,7 @@ __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
    if (c > __FTL_HL_MAX) *(long*)(p - 8) = __FTL_TAG(p);
    return p;
  }
@@ -384,7 +384,7 @@ index b132943..d028b90 100644
    if (n <= 1024) {
      long c = (long)((n + 15) >> 4);
      char* p = __ftl_free_lists[c];
-@@ -532,6 +536,12 @@ void* malloc(unsigned long n) {
+@@ -558,6 +562,12 @@ void* malloc(unsigned long n) {
    }
    return __ftl_malloc_slow(n);
  }
@@ -397,7 +397,7 @@ index b132943..d028b90 100644
  __thread char* __ftl_grown;
  __attribute__((noinline)) int __ftl_grow_in_place(char* p, long w, unsigned long n) {
    long cls = w >> 48, have = __FTL_SIZE(w);
-@@ -591,8 +601,7 @@ void __ftl_free_slow(char* c, long w) {
+@@ -624,8 +634,7 @@ void __ftl_free_slow(char* c, long w) {
      }
      __builtin_syscall(__FTL_NR_munmap, (long)(c - 16), sz + 16);
    } else if (cls == 254) {
@@ -407,7 +407,7 @@ index b132943..d028b90 100644
    }
  }
  __attribute__((noinline)) void __ftl_free_dead(char* c) {
-@@ -625,7 +634,7 @@ __attribute__((noinline)) void __ftl_free_hdr(char* c) {
+@@ -661,7 +670,7 @@ __attribute__((noinline)) void __ftl_free_hdr(char* c) {
    }
    __ftl_free_slow(c, w);
  }
@@ -416,7 +416,7 @@ index b132943..d028b90 100644
    if (!p) return;
    char* c = (char*)p;
    long hc = __ftl_hl_class(c);
-@@ -647,7 +656,13 @@ void free(void* p) {
+@@ -683,7 +692,13 @@ void free(void* p) {
    else *(char**)c = h;
    __ftl_free_lists[hc] = c;
  }
@@ -431,7 +431,7 @@ index b132943..d028b90 100644
    if ((unsigned long)n <= 1024) {
      long c = (n + 15) >> 4;
      char* p = __ftl_free_lists[c];
-@@ -670,6 +685,12 @@ char* __ftl_alloc(long n) {
+@@ -706,6 +721,12 @@ char* __ftl_alloc(long n) {
    if (!__ftl_last_block_zeroed) memset(p, 0, (unsigned long)(n < __FTL_BIG_KEEP ? n : __FTL_BIG_KEEP));
    return p;
  }
@@ -444,7 +444,7 @@ index b132943..d028b90 100644
  char* __ftl_alloc_raw(long n) {
    char* p = (char*)malloc((unsigned long)n + !n);
    if (!p) __ftl_out_of_memory();
-@@ -678,7 +699,7 @@ char* __ftl_alloc_raw(long n) {
+@@ -714,7 +735,7 @@ char* __ftl_alloc_raw(long n) {
  void* __ftl_operator_new(unsigned long n) { return __ftl_alloc_raw((long)n); }
  void __ftl_operator_delete(void* p) { free(p); }
  __thread long __ftl_node_freed[__FTL_HL_MAX + 1];
@@ -453,7 +453,7 @@ index b132943..d028b90 100644
    if ((unsigned long)n <= 1024) {
      long c = n > 0 ? (n + 15) >> 4 : 1;
      char* p = __ftl_free_lists[c];
-@@ -694,9 +715,15 @@ char* __ftl_node_take(long n) {
+@@ -730,9 +751,15 @@ char* __ftl_node_take(long n) {
        return p;
      }
    }
@@ -471,7 +471,7 @@ index b132943..d028b90 100644
    if ((unsigned long)(n - 1) < 1024) {
      long c = (n + 15) >> 4;
      char* p = __ftl_run_next[c];
-@@ -706,12 +733,18 @@ __attribute__((noinline)) char* __ftl_node_alloc(long n) {
+@@ -742,12 +769,18 @@ __attribute__((noinline)) char* __ftl_node_alloc(long n) {
        return p;
      }
    }
@@ -493,7 +493,7 @@ index b132943..d028b90 100644
      return;
    }
    long c = (n + 15) >> 4;
-@@ -727,6 +760,12 @@ void __ftl_node_free(char* p, long n) {
+@@ -763,6 +796,12 @@ void __ftl_node_free(char* p, long n) {
      __ftl_free_lists[c] = 0;
    }
  }
@@ -506,10 +506,10 @@ index b132943..d028b90 100644
  unsigned long malloc_usable_size(void* p) {
    if (!p) return 0;
    long hc = __ftl_hl_class((char*)p);
-@@ -735,25 +774,37 @@ unsigned long malloc_usable_size(void* p) {
-   if ((w >> 48) == 254) return (unsigned long)(__FTL_SIZE(*(long*)((char*)p - sz - 16)) - sz);
-   return (unsigned long)sz;
- }
+@@ -775,25 +814,37 @@ unsigned long malloc_usable_size(void* p) {
+ int mallopt(int option, int value) { return 1; }
+ int malloc_trim(unsigned long pad) { return 0; }
+ #endif
 -void* calloc(unsigned long n, unsigned long m) {
 +static void* __ftl_calloc_nl(unsigned long n, unsigned long m) {
    unsigned long t = n * m;
@@ -548,7 +548,7 @@ index b132943..d028b90 100644
  char* __ftl_um_alloc(long n) {
    char* u = n < 0 ? 0 : (char*)malloc((unsigned long)(n ? n : 1));
    if (!u) __ftl_out_of_memory();
-@@ -774,10 +825,10 @@ char* __ftl_um_alloc_exc(long n) {
+@@ -814,10 +865,10 @@ char* __ftl_um_alloc_exc(long n) {
    return (char*)memset(u, 0, 496);
  }
  void* memcpy(void* d, const void* s, unsigned long n);
@@ -562,7 +562,7 @@ index b132943..d028b90 100644
      return 0;
    }
    if (n > 0x7fffffffffffUL) { errno = 12; return 0; }
-@@ -786,10 +837,10 @@ void* realloc(void* p, unsigned long n) {
+@@ -826,10 +877,10 @@ void* realloc(void* p, unsigned long n) {
    if (hc) {
      long old = hc << 4;
      if ((long)n <= old && (old <= 128 || (long)n > old / 2)) return p;
@@ -575,7 +575,7 @@ index b132943..d028b90 100644
      return q;
    }
    if (*(long*)(c - 8) != (__FTL_TAG(c))) return 0;
-@@ -819,12 +870,18 @@ void* realloc(void* p, unsigned long n) {
+@@ -859,12 +910,18 @@ void* realloc(void* p, unsigned long n) {
      return h + 16;
    }
  copy:;

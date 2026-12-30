@@ -1,6 +1,6 @@
 # `rustc_codegen_ftlc`
 
-**An experimental, ultra-fast optimizing Rust (`rustc`) codegen backend powered by [FTLC](https://github.com/rysana-os/ftlc) `0.5.5`.**
+**An experimental, ultra-fast optimizing Rust (`rustc`) codegen backend powered by [FTLC](https://github.com/rysana-os/ftlc) `0.5.7`.**
 
 `rustc_codegen_ftlc` compiles real-world Rust workspaces — **500+ unmodified `crates.io` crates** including **`BurntSushi/ripgrep`**, **`astral-sh/ruff` (253 crates)**, **`sharkdp/fd`**, **`tokio` + `hyper` + `axum`**, **`wasmi`**, **`blake3` / `lz4_flex` / `pulldown-cmark` / `simd-json`**, and **`resvg` / `tiny-skia` / `image`** — into native Linux `x86_64` ELF objects (`ET_REL`), `cdylib` shared libraries, and `proc-macro` consumers that link directly with standard `rust-lld` / `cc`.
 
@@ -10,7 +10,7 @@ It bridges the classic gap between **Cranelift** (fast compiles, slow optimized 
 - **Runtime Performance (`v0.3.1` baseline, maintained in `v0.3.2`):** **`83.7%` geomean of LLVM 23 `-O3`** across 6 real-world domains (`1.19×` gap; **all-7 geomean `74.8%`**) — **`90.1%` on `ripgrep`** (`0.97×` on `dir_walk_321`!), **`86.7%` on `tokio`/`axum`** (`1.07×` on `async_plain`), **`84.7%` on `ruff`** (`1.07×` on `ruff format`), **`84.0%` on `wasmi`** (`1.02×` on `sieve`, `5.27×` vs Clif), **`81.2%` on `fd`** (25-run stabilized), **`76.3%` on `simd/codecs`** (`1.04×` on `simd-json`, `1.12×` on `lz4_flex`), and **`37.9%` on `resvg`/`image`** (`png` **`45.66 ms`**, `−11.3%` faster than `v0.3.0` via AVX2 `rotate_counted_loops`!) — **`4.02×` geomean faster than Cranelift `-O3`** (up to **`95.83×`** faster on `ripgrep -ic` Teddy!).
 - **Compile Speed:** **`1.85×` geomean less cold build CPU** than LLVM 23 `-O3` (up to **`2.85×`** less on `ripgrep`, **`2.59×`** less on `resvg`/`image`, **`2.36×`** less on `wasmi`, and **`0.31 s`** incremental rebuilds on the 253-crate `ruff` monorepo — faster than both LLVM and Cranelift).
 - **Correctness:** **`0 DIFF`** bit-for-bit output parity against LLVM 23 `-O3` across all 7 domains (including pixel-exact SVG/PNG/JPEG where Cranelift aborts with `SIGABRT`), **`2,049 / 2,049` (`100%`)** debug upstream unit & integration tests passing (`ripgrep` 1,366 + `ruff` 384 + `fd` 299), **`0` stray `%zmm`/`vmovdqu64`** outside `blake3`'s upstream AVX-512 `.S`, and verified `#[used]`/`#[link_section]`/`SHF_GNU_RETAIN`, `cdylib` (`dlopen`), `proc-macro`, and opt-in `FTLC_CGU_JOBS=N` fork-isolated compilation.
-- **Self-Contained Backend:** `libftlc_backend.so` (`4.0 MB`, `0 DT_NEEDED`, `0 %fs:`) is built by FTLC itself from a minimal object-mode patch on upstream `ftlc 0.5.5`.
+- **Self-Contained Backend:** `libftlc_backend.so` (`4.0 MB`, `0 DT_NEEDED`, `0 %fs:`) is built by FTLC itself from a minimal object-mode patch on upstream `ftlc 0.5.7`.
 
 ---
 
@@ -84,7 +84,7 @@ crates/rustc_codegen_ftlc/    (CodegenBackend plugin: librustc_codegen_ftlc.so)
    └── allocator.rs           std global allocator shim
    │
    ▼  C ABI (capi/ftlc_backend_capi.{h,cpp})
-build/libftlc_backend.so      (FTLC 0.5.5 IR optimizer + x86-64 codegen, post-inline devirt)
+build/libftlc_backend.so      (FTLC 0.5.7 IR optimizer + x86-64 codegen, post-inline devirt)
    │
    ▼  Raw code + globals + relocations + custom sections
 crates/ftlc-sys/              (Dynamic loader + `object`-crate ELF64 ET_REL .o writer)
@@ -99,12 +99,12 @@ rust-lld / cc                 (Standard Rust linking into native PIE executables
 
 ### 1. Prerequisites
 - Linux `x86_64` with `rustc` nightly + `rustc-dev` & `llvm-tools` components (`rust-toolchain.toml` pins the expected components).
-- [FTLC `0.5.5`](https://github.com/rysana-os/ftlc) binary (`ftlc`) and a local clone of `ftlc` source in `./ftlc`.
+- [FTLC `0.5.7`](https://github.com/rysana-os/ftlc) binary (`ftlc`) and a local clone of `ftlc` source in `./ftlc`.
 
 ### 2. Build From Source
 ```bash
-# Clone upstream ftlc 0.5.5 if not already present
-git clone --depth 1 --branch 0.5.5 https://github.com/rysana-os/ftlc.git ftlc
+# Clone upstream ftlc 0.5.7 if not already present
+git clone --depth 1 --branch 0.5.7 https://github.com/rysana-os/ftlc.git ftlc
 
 # Patch ftlc for object-mode & compile libftlc_backend.so (0 DT_NEEDED, 0 %fs:)
 FTLC_BIN=/path/to/ftlc bash capi/build_backend.sh

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  FTLC_VERSION: "0.5.5"
+  FTLC_VERSION: "0.5.7"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'examples/*/Cargo.toml') }}
           restore-keys: cargo-${{ runner.os }}-
 
-      - name: Cache FTLC 0.5.5 binary & source
+      - name: Cache FTLC 0.5.7 binary & source
         id: ftlc-cache
         uses: actions/cache@v5
         with:
@@ -41,7 +41,7 @@ jobs:
             ftlc
           key: ftlc-${{ env.FTLC_VERSION }}-x64-linux-v4
 
-      - name: Download FTLC 0.5.5 (binary + source)
+      - name: Download FTLC 0.5.7 (binary + source)
         if: steps.ftlc-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p .ftlc-bin

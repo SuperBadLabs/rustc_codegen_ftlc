@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  FTLC_VERSION: "0.5.5"
+  FTLC_VERSION: "0.5.7"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -25,7 +25,7 @@ jobs:
         with:
           components: rustc-dev, rust-src, llvm-tools, rustc-codegen-cranelift-preview
 
-      - name: Download FTLC 0.5.5 (binary + source)
+      - name: Download FTLC 0.5.7 (binary + source)
         run: |
           mkdir -p .ftlc-bin
           curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/${FTLC_VERSION}/ftlc-x64-linux" \

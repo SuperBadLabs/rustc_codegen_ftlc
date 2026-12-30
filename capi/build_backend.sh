@@ -55,7 +55,7 @@ else
     echo "==> $FTLC_BIN_ABS lacks -shared; bootstrapping $FTLC_SHARED_BIN_ABS from $FTLC_DIR"
     mkdir -p "$(dirname "$FTLC_SHARED_BIN_ABS")"
     git -C "$FTLC_DIR" checkout -- .
-    git -C "$FTLC_DIR" apply "$ROOT/patches/ftlc_0.5.5_shared.patch"
+    git -C "$FTLC_DIR" apply "$ROOT/patches/ftlc_0.5.7_shared.patch"
     (
         cd "$FTLC_DIR"
         rm -rf build/gen && mkdir -p build/gen

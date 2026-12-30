@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Apply minimal, clean object-mode backend patches to rysana-os/ftlc v0.5.5
+Apply minimal, clean object-mode backend patches to rysana-os/ftlc v0.5.7
 so its IR optimizer + x86-64 codegen can be compiled as a standalone C library
 (libftlc_backend.so) for rustc_codegen_ftlc.
 
@@ -1957,7 +1957,7 @@ patch(
 patch(
     "src/arch/x64/codegen.cpp",
     """    void plain_atomic_access(Inst* i) {
-        if (fence_bytes(asm_kind(i))) {""",
+        bool lock_or = asm_kind(i) == AsmOp::Mfence && asm_arg(i);""",
     """    void plain_atomic_access(Inst* i) {
         if (asm_kind(i) == AsmOp::EhEdgeCheck) return;
         if (asm_kind(i) == AsmOp::EhExcPtr) {
@@ -1968,7 +1968,7 @@ patch(
             }
             return;
         }
-        if (fence_bytes(asm_kind(i))) {""",
+        bool lock_or = asm_kind(i) == AsmOp::Mfence && asm_arg(i);""",
 )
 patch(
     "src/arch/x64/codegen.cpp",
