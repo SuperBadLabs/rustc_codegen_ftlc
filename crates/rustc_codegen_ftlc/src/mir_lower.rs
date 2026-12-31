@@ -133,6 +133,8 @@ pub struct CodegenCx<'tcx> {
     pub is_aarch64: bool,
     pub is_macos: bool,
     pub has_neon: bool,
+    pub has_a64_crc: bool,
+    pub has_a64_pmull: bool,
     pub emit_debug_lines: bool,
     pub unwind_enabled: bool,
     pub debug_meta: Option<DebugMetaBuilder>,
@@ -156,6 +158,8 @@ impl<'tcx> CodegenCx<'tcx> {
             is_aarch64: false,
             is_macos: false,
             has_neon: false,
+            has_a64_crc: false,
+            has_a64_pmull: false,
             emit_debug_lines,
             unwind_enabled,
             debug_meta: if emit_debug_lines { Some(DebugMetaBuilder::new(tcx)) } else { None },
@@ -3979,9 +3983,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         }
                         let (iv, ft) = in_val.expect("frintn asm without input operand");
                         assert!(matches!(ft, FtlcTy::F32 | FtlcTy::F64), "frintn asm requires F32/F64, got {ft:?}");
-                        let cname = if ft == FtlcTy::F64 { "rint" } else { "rintf" };
-                        let f = self.cx.get_or_declare_extern_c(cname, ft, &[ft]);
-                        let res = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, ft as u8, [iv].as_ptr(), 1) };
+                        let res = unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x08, iv)
+                        };
                         if let Some(dp) = out_pl {
                             let d = self.lower_place(dp);
                             self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, ft));
@@ -5683,7 +5687,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let ft = if is_f32 { FtlcTy::F32 } else { FtlcTy::F64 };
                 let (v, l) = self.lower_operand(&args[0].node);
                 let (vi, _) = self.val_as_scalar(v, l);
-                let res = if self.cx.has_avx2
+                let res = if (self.cx.has_avx2 || self.cx.is_aarch64)
                     && matches!(
                         name,
                         "floorf32"
@@ -5710,6 +5714,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         },
                         "truncf32" | "truncf64" => unsafe {
                             (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 0x0B, vi)
+                        },
+                        "roundf32" | "roundf64" if self.cx.is_aarch64 => unsafe {
+                            (self.api.emit_fround)(self.ftlc_fn, self.cur_bb, ft as u8, 16, vi)
                         },
                         "roundf32" | "roundf64" => {
                             let half_down = self.emit_fconst(

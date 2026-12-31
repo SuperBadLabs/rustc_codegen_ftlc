@@ -3465,4 +3465,108 @@ patch(
     "#elif !defined(__FTLC__) && (defined(__apple_build_version__) ? __clang_major__ < 17 : defined(__clang__) ? __clang_major__ < 18 : __GNUC__ < 14)\n",
 )
 
+# 25. src/arch/a64/codegen.cpp: fix O(K^2) unmemoized indexed()/scales() scans in FuncGen::analyze()
+# (eliminates the ~235s compile-time cliff on functions with large Alloca / table init like moxcms).
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        auto indexed = [&](const Inst* a) {
+            return optimized_ && any_of(uses_[a->id], [&](const Inst* u) {
+                return u->op == Op::Add && u->ty == Ty::I64 && u->ops[0] == a && u->ops[1] != a && u->ops[1]->op != Op::Const;
+            });
+        };""",
+    """        Vec<u8> indexed_cache(n, 0);
+        auto indexed = [&](const Inst* a) -> bool {
+            if (!optimized_) return false;
+            u8& c = indexed_cache[a->id];
+            if (c) return c == 2;
+            bool r = any_of(uses_[a->id], [&](const Inst* u) {
+                return u->op == Op::Add && u->ty == Ty::I64 && u->ops[0] == a && u->ops[1] != a && u->ops[1]->op != Op::Const;
+            });
+            c = r ? 2 : 1;
+            return r;
+        };""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                for (Inst* o : i->ops)
+                    if (made_in_place(o)) skip_[o->id] = Fold::Remat;
+                if (made_in_place(i)""",
+    """                for (Inst* o : i->ops)
+                    if (skip_[o->id] == Fold::None && made_in_place(o)) skip_[o->id] = Fold::Remat;
+                if (skip_[i->id] == Fold::None && made_in_place(i)""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        for (Block* b : f_.blocks)
+            for (Inst* i : b->insts) {
+                if (i->dead || i->op != Op::Add || i->ty != Ty::I64) continue;""",
+    """        Vec<u8> scales_bad(n, 0);
+        for (Block* b : f_.blocks)
+            for (Inst* i : b->insts) {
+                if (i->dead || i->op != Op::Add || i->ty != Ty::I64) continue;""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                auto scales = [&](const Inst* s) {
+                    return s->op == Op::Shl && s->ops[1]->op == Op::Const && s->ops[0] != s && std::ranges::all_of(uses_[s->id], [&](const Inst* a) {
+                        return a->op == Op::Add && a->ty == Ty::I64 && a->ops[1] == s && a->ops[0] != s && !uses_[a->id].empty()
+                            && skip_[a->ops[0]->id] == Fold::None
+                            && std::ranges::all_of(uses_[a->id], [&](Inst* u) { return mem_user(u, a) && i64(access_log2(u)) == s->ops[1]->imm; });
+                    });
+                };""",
+    """                auto scales = [&](const Inst* s) -> bool {
+                    if (scales_bad[s->id]) return false;
+                    bool ok = s->op == Op::Shl && s->ops[1]->op == Op::Const && s->ops[0] != s && std::ranges::all_of(uses_[s->id], [&](const Inst* a) {
+                        return a->op == Op::Add && a->ty == Ty::I64 && a->ops[1] == s && a->ops[0] != s && !uses_[a->id].empty()
+                            && skip_[a->ops[0]->id] == Fold::None
+                            && std::ranges::all_of(uses_[a->id], [&](Inst* u) { return mem_user(u, a) && i64(access_log2(u)) == s->ops[1]->imm; });
+                    });
+                    if (!ok) scales_bad[s->id] = 1;
+                    return ok;
+                };""",
+)
+
+# 26. src/arch/a64/neon_form.h: add exact TBL.16B (opc=14), PMULL.1Q (opc=15),
+# and general 2-reg misc unary NEON (opc=24) under vop_neon kind=3.
+patch(
+    "src/arch/a64/neon_form.h",
+    """            if (opc == 13) return {F::MulHigh, u8(size), 0, u != 0};
+            if (opc == 10) return {F::DupLane, u8(size)};""",
+    """            if (opc == 13) return {F::MulHigh, u8(size), 0, u != 0};
+            if (opc == 14) return {F::Bin, 0, 0, false, 0x4E000000u};
+            if (opc == 15) return {F::Bin, 0, 0, false, 0x0EE0E000u};
+            if (opc == 24) {
+                u32 imm = u32(enc >> vop_imm_shift) & 255;
+                return {F::Across, u8(size), 0, u != 0, 0x0E210800u | ((imm >> 5) & 1) << 30 | u << 29 | size << 22 | (imm & 31) << 12};
+            }
+            if (opc == 10) return {F::DupLane, u8(size)};""",
+)
+
+# 27. src/arch/a64/codegen.cpp: allow Ty::V128 + mem==Ty::F64 in vector() for f64x2 NEON ops.
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
+        u32 d = D(i, FS0), dbl = !f32;""",
+    """        bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, f64 = i->ty == Ty::V2F64 || (i->ty == Ty::V128 && i->mem == Ty::F64), lanes = f32 || f64;
+        u32 d = D(i, FS0), dbl = f64;""",
+)
+
+# 28. src/arch/a64/codegen.cpp: emit ARMv8 CRC32* instructions for Op::GOp (gated by caller on +crc / Apple Silicon).
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            case Op::GlobalAddr:
+            case Op::StrAddr: return value(i);
+            case Op::Add:  case Op::Sub:  case Op::Mul:   case Op::SDiv:""",
+    """            case Op::GlobalAddr:
+            case Op::StrAddr: return value(i);
+            case Op::GOp: {
+                if (!live(i)) return;
+                u32 d = D(i, S0), rn = R(i->ops[0], S0), rm = R(i->ops[1], S1);
+                u32 sz = u32(i->imm) & 3u, is_c = (u32(i->imm) >> 2) & 1u;
+                a_.ins(0x1AC04000u | u32(sz == 3) << 31 | is_c << 12 | sz << 10 | rm << 16 | rn << 5 | d);
+                return done(i, d);
+            }
+            case Op::Add:  case Op::Sub:  case Op::Mul:   case Op::SDiv:""",
+)
+
 print("All FTLC object-mode backend patches applied cleanly!")

@@ -425,6 +425,160 @@ fn main() {
         let mut qout = [0i32; 4];
         vst1q_s32(qout.as_mut_ptr(), vqrdmlshq_s32(qa, qb, qc));
         assert_eq!(qout, [i32::MIN; 4]);
+
+        // 16. Native NEON FP min/max (nm vs NaN-propagating), rounding, fcvt*, fma, div, sqrt
+        let fa = vld1q_f32([1.0f32, f32::NAN, -0.0, f32::INFINITY].as_ptr());
+        let fb = vld1q_f32([2.0f32, 3.0, 0.0, -5.0].as_ptr());
+        let mut fout = [0.0f32; 4];
+        vst1q_f32(fout.as_mut_ptr(), vminnmq_f32(fa, fb));
+        assert_eq!(fout[0], 1.0);
+        assert_eq!(fout[1], 3.0); // fminnm prefers number over NaN
+        assert_eq!(fout[3], -5.0);
+        vst1q_f32(fout.as_mut_ptr(), vmaxnmq_f32(fa, fb));
+        assert_eq!(fout[0], 2.0);
+        assert_eq!(fout[1], 3.0); // fmaxnm prefers number over NaN
+        assert_eq!(fout[3], f32::INFINITY);
+        vst1q_f32(fout.as_mut_ptr(), vminq_f32(fa, fb));
+        assert!(fout[1].is_nan()); // fmin propagates NaN
+        vst1q_f32(fout.as_mut_ptr(), vmaxq_f32(fa, fb));
+        assert!(fout[1].is_nan()); // fmax propagates NaN
+
+        let fc = vld1q_f32([10.0f32, 20.0, 30.0, 40.0].as_ptr());
+        vst1q_f32(fout.as_mut_ptr(), vfmaq_f32(fc, vld1q_f32([1.0, 2.0, 3.0, 4.0].as_ptr()), vld1q_f32([2.0, 3.0, 4.0, 5.0].as_ptr())));
+        assert_eq!(fout, [12.0, 26.0, 42.0, 60.0]);
+        vst1q_f32(fout.as_mut_ptr(), vsqrtq_f32(vld1q_f32([4.0, 9.0, 16.0, 25.0].as_ptr())));
+        assert_eq!(fout, [2.0, 3.0, 4.0, 5.0]);
+        vst1q_f32(fout.as_mut_ptr(), vdivq_f32(vld1q_f32([10.0, 15.0, 24.0, 35.0].as_ptr()), vld1q_f32([2.0, 3.0, 4.0, 5.0].as_ptr())));
+        assert_eq!(fout, [5.0, 5.0, 6.0, 7.0]);
+
+        // Scalar rounding (FRINT*)
+        assert_eq!(std::hint::black_box(2.5f32).round_ties_even(), 2.0);
+        assert_eq!(std::hint::black_box(3.5f32).round_ties_even(), 4.0);
+        assert_eq!(std::hint::black_box(-2.5f32).round_ties_even(), -2.0);
+        assert_eq!(std::hint::black_box(2.5f32).round(), 3.0);
+        assert_eq!(std::hint::black_box(-2.5f32).round(), -3.0);
+        assert_eq!(std::hint::black_box(2.3f64).ceil(), 3.0);
+        assert_eq!(std::hint::black_box(-2.3f64).floor(), -3.0);
+        assert_eq!(std::hint::black_box(-2.7f64).trunc(), -2.0);
+
+        // Vector fcvt{n,z}{s,u} saturation & NaN -> 0
+        let fv = vld1q_f32([2.5f32, -5.0, 1e20, f32::NAN].as_ptr());
+        let mut s32out = [0i32; 4];
+        vst1q_s32(s32out.as_mut_ptr(), vcvtnq_s32_f32(fv));
+        assert_eq!(s32out, [2, -5, i32::MAX, 0]);
+        let mut u32out = [0u32; 4];
+        vst1q_u32(u32out.as_mut_ptr(), vcvtq_u32_f32(fv));
+        assert_eq!(u32out, [2, 0, u32::MAX, 0]);
+
+        // addp, umaxp, uaddlp, saddlp
+        let p0 = vld1q_u8([1, 5, 2, 9, 10, 3, 255, 0, 4, 4, 8, 7, 12, 11, 0, 1].as_ptr());
+        let p1 = vld1q_u8([2, 1, 3, 6, 4, 9, 5, 8, 0, 0, 200, 100, 15, 16, 1, 2].as_ptr());
+        let mut pout = [0u8; 16];
+        vst1q_u8(pout.as_mut_ptr(), vpaddq_u8(p0, p1));
+        assert_eq!(pout, [6, 11, 13, 255, 8, 15, 23, 1, 3, 9, 13, 13, 0, 44, 31, 3]);
+        vst1q_u8(pout.as_mut_ptr(), vpmaxq_u8(p0, p1));
+        assert_eq!(pout, [5, 9, 10, 255, 4, 8, 12, 1, 2, 6, 9, 8, 0, 200, 16, 2]);
+        let mut u16out = [0u16; 8];
+        vst1q_u16(u16out.as_mut_ptr(), vpaddlq_u8(p0));
+        assert_eq!(u16out, [6, 11, 13, 255, 8, 15, 23, 1]);
+        let mut i16out = [0i16; 8];
+        vst1q_s16(i16out.as_mut_ptr(), vpaddlq_s8(vld1q_s8([-1, -2, 100, 100, -128, -128, 127, 127, 0, 5, -5, 5, 1, -2, 3, -4].as_ptr())));
+        assert_eq!(i16out, [-3, 200, -256, 254, 5, 0, -1, -1]);
+
+        // sshl / ushl / srshl / urshl (verifies SRSHL/URSHL opcode 10!)
+        let sv = vld1q_s32([1i32, -8, 16, 5].as_ptr());
+        let sh = vld1q_s32([2i32, -1, -2, 0].as_ptr());
+        let mut sout = [0i32; 4];
+        vst1q_s32(sout.as_mut_ptr(), vshlq_s32(sv, sh));
+        assert_eq!(sout, [4, -4, 4, 5]);
+        vst1q_s32(sout.as_mut_ptr(), vrshlq_s32(vld1q_s32([5i32, 7, 1, -3].as_ptr()), vld1q_s32([-1, -2, -1, -1].as_ptr())));
+        assert_eq!(sout, [3, 2, 1, -1]); // rounding right shift: (5+1)>>1=3, (7+2)>>2=2, (1+1)>>1=1, (-3+1)>>1=-1
+        let mut uout = [0u32; 4];
+        vst1q_u32(uout.as_mut_ptr(), vrshlq_u32(vld1q_u32([5u32, 7, 1, 2].as_ptr()), vld1q_s32([-1, -2, -1, -1].as_ptr())));
+        assert_eq!(uout, [3, 2, 1, 1]);
+
+        // sqdmulh / sqrdmulh
+        let ma = vdupq_n_s16(0x4000);
+        let mb = vdupq_n_s16(0x4000);
+        let mut mout = [0i16; 8];
+        vst1q_s16(mout.as_mut_ptr(), vqdmulhq_s16(ma, mb));
+        assert_eq!(mout, [0x2000; 8]);
+        vst1q_s16(mout.as_mut_ptr(), vqrdmulhq_s16(vdupq_n_s16(i16::MIN), vdupq_n_s16(i16::MIN)));
+        assert_eq!(mout, [i16::MAX; 8]);
+
+        // Unsigned comparisons (CMHI / CMHS)
+        let ua = vld1q_u32([0u32, 5, u32::MAX, 10].as_ptr());
+        let ub = vld1q_u32([1u32, 5, 1, 20].as_ptr());
+        vst1q_u32(uout.as_mut_ptr(), vcgtq_u32(ua, ub));
+        assert_eq!(uout, [0, 0, u32::MAX, 0]);
+        vst1q_u32(uout.as_mut_ptr(), vcgeq_u32(ua, ub));
+        assert_eq!(uout, [0, u32::MAX, u32::MAX, 0]);
+        vst1q_u32(uout.as_mut_ptr(), vcltq_u32(ua, ub));
+        assert_eq!(uout, [u32::MAX, 0, 0, u32::MAX]);
+        vst1q_u32(uout.as_mut_ptr(), vcleq_u32(ua, ub));
+        assert_eq!(uout, [u32::MAX, u32::MAX, 0, u32::MAX]);
+
+        // Hardware CRC32 / CRC32C / PMULL64 (when enabled by target feature / Apple Silicon)
+        #[cfg(target_feature = "crc")]
+        {
+            let mut c = !0u32;
+            for &b in b"123456789" {
+                c = __crc32b(c, b);
+            }
+            assert_eq!(!c, 0xCBF4_3926);
+            let mut cc = !0u32;
+            for &b in b"123456789" {
+                cc = __crc32cb(cc, b);
+            }
+            assert_eq!(!cc, 0xE306_9283);
+            assert_eq!(!__crc32b(__crc32d(!0u32, u64::from_le_bytes(*b"12345678")), b'9'), 0xCBF4_3926);
+            assert_eq!(!__crc32cd(!0u32, u64::from_le_bytes(*b"12345678")) ^ 0, !__crc32cd(!0u32, u64::from_le_bytes(*b"12345678")));
+            let c_h = !__crc32b(__crc32w(__crc32h(!0u32, u16::from_le_bytes([b'1', b'2'])), u32::from_le_bytes(*b"3456")), b'7');
+            assert_eq!(c_h, !__crc32b(__crc32b(__crc32b(__crc32b(__crc32b(__crc32b(__crc32b(!0u32, b'1'), b'2'), b'3'), b'4'), b'5'), b'6'), b'7'));
+        }
+        #[cfg(target_feature = "aes")]
+        {
+            // Carryless product of 0b1011 * 0b1101 = 0b1011 ^ 0b101100 ^ 0b1011000 = 0b1111111 = 0x7F
+            assert_eq!(vmull_p64(0b1011, 0b1101), 0x7F);
+            // High bit wrap check: (1<<63) * (1<<63) = 1<<126
+            assert_eq!(vmull_p64(1u64 << 63, 1u64 << 63), 1u128 << 126);
+        }
+
+        // 17. 2-source NEON permutes (UZP/ZIP/TRN) and 32-byte dual-128 array ops
+        let pa = vld1q_u8([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].as_ptr());
+        let pb = vld1q_u8([16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31].as_ptr());
+        let mut p_u8 = [0u8; 16];
+        vst1q_u8(p_u8.as_mut_ptr(), vuzp1q_u8(pa, pb));
+        assert_eq!(p_u8, [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]);
+        vst1q_u8(p_u8.as_mut_ptr(), vuzp2q_u8(pa, pb));
+        assert_eq!(p_u8, [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]);
+
+        let za = vld1q_u16([0, 1, 2, 3, 4, 5, 6, 7].as_ptr());
+        let zb = vld1q_u16([10, 11, 12, 13, 14, 15, 16, 17].as_ptr());
+        let mut p_u16 = [0u16; 8];
+        vst1q_u16(p_u16.as_mut_ptr(), vzip1q_u16(za, zb));
+        assert_eq!(p_u16, [0, 10, 1, 11, 2, 12, 3, 13]);
+        vst1q_u16(p_u16.as_mut_ptr(), vzip2q_u16(za, zb));
+        assert_eq!(p_u16, [4, 14, 5, 15, 6, 16, 7, 17]);
+
+        let ta = vld1q_u32([1, 2, 3, 4].as_ptr());
+        let tb = vld1q_u32([5, 6, 7, 8].as_ptr());
+        let mut p_u32 = [0u32; 4];
+        vst1q_u32(p_u32.as_mut_ptr(), vtrn1q_u32(ta, tb));
+        assert_eq!(p_u32, [1, 5, 3, 7]);
+        vst1q_u32(p_u32.as_mut_ptr(), vtrn2q_u32(ta, tb));
+        assert_eq!(p_u32, [2, 6, 4, 8]);
+
+        let a32: [u8; 32] = std::hint::black_box(core::array::from_fn(|i| (i * 3) as u8));
+        let b32: [u8; 32] = std::hint::black_box(core::array::from_fn(|i| (i + 5) as u8));
+        let c32: [u8; 32] = core::array::from_fn(|i| a32[i].wrapping_sub(b32[i]));
+        assert_eq!(c32[0], 251);
+        assert_eq!(c32[31], 93u8.wrapping_sub(36));
+
+        let af8: [f32; 8] = std::hint::black_box([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let bf8: [f32; 8] = std::hint::black_box([8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
+        let cf8: [f32; 8] = core::array::from_fn(|i| af8[i] * bf8[i]);
+        assert_eq!(cf8, [8.0, 14.0, 18.0, 20.0, 20.0, 18.0, 14.0, 8.0]);
     }
 
     println!("ABI_A64_OK s={s} sn={sn} r128={r128}");

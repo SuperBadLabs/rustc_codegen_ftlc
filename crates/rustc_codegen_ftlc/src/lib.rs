@@ -53,16 +53,17 @@ pub fn obj_format_for_session(sess: &Session) -> ftlc_sys::ObjFormat {
     }
 }
 
-fn linux_cpuinfo_has_atomics() -> bool {
+fn linux_cpuinfo_has_feature(feat: &str) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
             return text.lines().any(|l| {
                 l.starts_with("Features")
-                    && l.split_whitespace().any(|tok| tok == "atomics")
+                    && l.split_whitespace().any(|tok| tok == feat)
             });
         }
     }
+    let _ = feat;
     false
 }
 
@@ -165,15 +166,22 @@ impl CodegenBackend for FtlcCodegenBackend {
             && max_cgu_workers > 1
             && !dump_ir;
         let enable_avx2 = !is_aarch64 && cpu != "x86-64";
+        let a64_apple = is_aarch64 && (is_macos || cpu.starts_with("apple-"));
         let mut enable_lse = is_aarch64
-            && (is_macos
-                || cpu.starts_with("apple-")
-                || (cpu == "native" && linux_cpuinfo_has_atomics()));
+            && (a64_apple || (cpu == "native" && linux_cpuinfo_has_feature("atomics")));
+        let mut enable_crc = is_aarch64
+            && (a64_apple || (cpu == "native" && linux_cpuinfo_has_feature("crc32")));
+        let mut enable_pmull = is_aarch64
+            && (a64_apple || (cpu == "native" && linux_cpuinfo_has_feature("pmull")));
         if is_aarch64 {
             for feat in tcx.sess.opts.cg.target_feature.split(',') {
                 match feat.trim() {
                     "+lse" => enable_lse = true,
                     "-lse" => enable_lse = false,
+                    "+crc" => enable_crc = true,
+                    "-crc" => enable_crc = false,
+                    "+aes" | "+pmull" => enable_pmull = true,
+                    "-aes" | "-pmull" => enable_pmull = false,
                     _ => {}
                 }
             }
@@ -203,8 +211,10 @@ impl CodegenBackend for FtlcCodegenBackend {
             cx.is_aarch64 = is_aarch64;
             cx.is_macos = is_macos;
             cx.has_neon = is_aarch64;
+            cx.has_a64_crc = enable_crc;
+            cx.has_a64_pmull = enable_pmull;
             if is_aarch64 {
-                cx.ftlc.set_a64_isa(enable_lse, enable_lse, enable_lse, is_macos);
+                cx.ftlc.set_a64_isa(enable_lse, enable_crc, enable_pmull, is_macos);
                 cx.has_avx2 = false;
             } else if enable_avx2 {
                 cx.ftlc.set_isa(true, true, true);
