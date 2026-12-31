@@ -119,6 +119,7 @@ jobs:
           sha256sum rustc_codegen_ftlc-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
             rustc_codegen_ftlc-*.tar.gz \
             SHA256SUMS \
             --title "rustc_codegen_ftlc ${GITHUB_REF_NAME}" \
