@@ -37,3 +37,12 @@ test "$OUT_LLVM" = "$OUT_CLIF"    || { echo "FAIL: LLVM != Cranelift"; exit 1; }
 test "$OUT_LLVM" = "$OUT_FTLC_O0" || { echo "FAIL: LLVM != FTLC -O0"; exit 1; }
 test "$OUT_LLVM" = "$OUT_FTLC_O3" || { echo "FAIL: LLVM != FTLC -O3"; exit 1; }
 echo "ALL 4 BUILDS MATCH BIT-FOR-BIT (0 DIFF)!"
+
+if [[ "$(uname -m)" == "x86_64" ]]; then
+    echo "==> Compiling & running tests/x86_simd_ext_tests.rs (FTLC -O3 vs LLVM -O3)"
+    rustc +nightly --edition=2021 -C opt-level=3 -C target-cpu=x86-64-v3 "$ROOT/tests/x86_simd_ext_tests.rs" -o /tmp/x86_simd_ftlc_ref_llvm
+    rustc +nightly --edition=2021 -Z codegen-backend="$FTLC_SO" -C opt-level=3 -C target-cpu=x86-64-v3 "$ROOT/tests/x86_simd_ext_tests.rs" -o /tmp/x86_simd_ftlc_o3
+    OUT_X86_FTLC=$(/tmp/x86_simd_ftlc_o3)
+    echo "x86_simd_ext FTLC -O3: $OUT_X86_FTLC"
+    test "$OUT_X86_FTLC" = "X86_SIMD_EXT_OK" || { echo "FAIL: x86_simd_ext_tests"; exit 1; }
+fi

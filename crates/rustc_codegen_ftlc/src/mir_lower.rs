@@ -283,7 +283,8 @@ impl<'tcx> CodegenCx<'tcx> {
         if let Some(&f) = self.fn_map.get(&instance) {
             return f;
         }
-        let sym = self.tcx.symbol_name(instance).name.to_string();
+        let raw_sym = self.tcx.symbol_name(instance).name;
+        let sym = raw_sym.strip_prefix('\x01').unwrap_or(raw_sym).to_string();
         let lowered = self.fn_abi_of_instance(instance);
         let inst_ty = instance.ty(self.tcx, self.typing_env());
         let is_variadic = match inst_ty.kind() {
@@ -329,7 +330,8 @@ impl<'tcx> CodegenCx<'tcx> {
         if let Some(&f) = self.fn_map.get(&instance) {
             return f;
         }
-        let sym = self.tcx.symbol_name(instance).name.to_string();
+        let raw_sym = self.tcx.symbol_name(instance).name;
+        let sym = raw_sym.strip_prefix('\x01').unwrap_or(raw_sym).to_string();
         if let Some(&f) = self.fn_by_name.get(&sym) {
             self.fn_map.insert(instance, f);
             return f;
@@ -3432,6 +3434,71 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             let d = self.lower_place(pl);
                             self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(val, FtlcTy::I32));
                         }
+                    }
+                } else if !self.cx.is_aarch64 && trimmed == "xgetbv" {
+                    // Lower x86_64 `xgetbv` (used by neo_frizbee / cpuid runtime detection),
+                    // matching `llvm.x86.xgetbv`: report X87+SSE+AVX (0x7) on AVX2 targets and
+                    // X87 (0x1) baseline, keeping AVX-512 OS state bit cleared.
+                    let mut ecx_val: Option<*mut FtlcInst> = None;
+                    let mut out_eax: Option<Place<'tcx>> = None;
+                    let mut out_edx: Option<Place<'tcx>> = None;
+                    for op in operands.iter() {
+                        match op {
+                            mir::InlineAsmOperand::In { reg, value } => {
+                                let rname = format!("{reg:?}").to_ascii_lowercase();
+                                let (v, l) = self.lower_operand(value);
+                                let (vi, vt) = self.val_as_scalar(v, l);
+                                let v32 = self.coerce_int(vi, vt, FtlcTy::I32, false);
+                                if rname.contains("cx") {
+                                    ecx_val = Some(v32);
+                                }
+                            }
+                            mir::InlineAsmOperand::Out { reg, place, .. } => {
+                                let rname = format!("{reg:?}").to_ascii_lowercase();
+                                if rname.contains("ax") {
+                                    out_eax = *place;
+                                } else if rname.contains("dx") {
+                                    out_edx = *place;
+                                }
+                            }
+                            mir::InlineAsmOperand::InOut { reg, in_value, out_place, .. } => {
+                                let rname = format!("{reg:?}").to_ascii_lowercase();
+                                let (v, l) = self.lower_operand(in_value);
+                                let (vi, vt) = self.val_as_scalar(v, l);
+                                let v32 = self.coerce_int(vi, vt, FtlcTy::I32, false);
+                                if rname.contains("cx") {
+                                    ecx_val = Some(v32);
+                                }
+                                if rname.contains("ax") {
+                                    out_eax = *out_place;
+                                } else if rname.contains("dx") {
+                                    out_edx = *out_place;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let c0 = self.emit_const(FtlcTy::I32, 0);
+                    let xcr0_lo = self.emit_const(FtlcTy::I32, if self.cx.has_avx2 { 0x7 } else { 0x1 });
+                    let lo = if let Some(cx) = ecx_val {
+                        let is_xcr0 = self.emit_binop(BinOp::Eq, FtlcTy::I32, cx, c0);
+                        unsafe {
+                            (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, is_xcr0, xcr0_lo, c0)
+                        }
+                    } else {
+                        xcr0_lo
+                    };
+                    if let Some(pl) = out_eax {
+                        let d = self.lower_place(pl);
+                        let dt = abi::layout_scalar_ty(d.layout).unwrap_or(FtlcTy::I32);
+                        let c = self.coerce_int(lo, FtlcTy::I32, dt, false);
+                        self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(c, dt));
+                    }
+                    if let Some(pl) = out_edx {
+                        let d = self.lower_place(pl);
+                        let dt = abi::layout_scalar_ty(d.layout).unwrap_or(FtlcTy::I32);
+                        let z = self.coerce_int(c0, FtlcTy::I32, dt, false);
+                        self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(z, dt));
                     }
                 } else if matches!(
                     trimmed.split_whitespace().next().unwrap_or(""),

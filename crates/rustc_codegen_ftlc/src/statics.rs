@@ -9,7 +9,8 @@ impl<'tcx> CodegenCx<'tcx> {
             return idx;
         }
         let instance = Instance::mono(self.tcx, def_id);
-        let sym = self.tcx.symbol_name(instance).name.to_string();
+        let raw_sym = self.tcx.symbol_name(instance).name;
+        let sym = raw_sym.strip_prefix('\x01').unwrap_or(raw_sym).to_string();
         let is_tls = self.tcx.is_thread_local_static(def_id)
             || self.tcx.codegen_fn_attrs(def_id).flags.contains(
                 rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::THREAD_LOCAL,
@@ -65,7 +66,8 @@ impl<'tcx> CodegenCx<'tcx> {
         }
         // Not defined in this CGU (either owned by another CGU or an external crate): emit extern ref.
         let instance = Instance::mono(self.tcx, def_id);
-        let sym = self.tcx.symbol_name(instance).name.to_string();
+        let raw_sym = self.tcx.symbol_name(instance).name;
+        let sym = raw_sym.strip_prefix('\x01').unwrap_or(raw_sym).to_string();
         let is_tls = force_tls
             || self.tcx.is_thread_local_static(def_id)
             || self.tcx.codegen_fn_attrs(def_id).flags.contains(
