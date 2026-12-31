@@ -53,6 +53,19 @@ pub fn obj_format_for_session(sess: &Session) -> ftlc_sys::ObjFormat {
     }
 }
 
+fn linux_cpuinfo_has_atomics() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+            return text.lines().any(|l| {
+                l.starts_with("Features")
+                    && l.split_whitespace().any(|tok| tok == "atomics")
+            });
+        }
+    }
+    false
+}
+
 fn opt_level_to_ftlc(opt: OptLevel) -> i32 {
     match opt {
         OptLevel::No => 0,
@@ -80,7 +93,7 @@ impl CodegenBackend for FtlcCodegenBackend {
             };
             let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(default_cpu);
             if cpu.starts_with("apple-") || matches!(sess.target.os, rustc_target::spec::Os::MacOs) {
-                for f in ["crc", "lse", "aes", "sha2", "rcpc", "dotprod", "fp16", "rdm", "sha3"] {
+                for f in ["crc", "lse", "rcpc", "rdm"] {
                     features.insert(Symbol::intern(f));
                 }
             }
@@ -141,17 +154,30 @@ impl CodegenBackend for FtlcCodegenBackend {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .max(1);
-        let use_fork_pool = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && !merge_cgus
-            && cgus.len() > 1
-            && max_cgu_workers > 1
-            && !dump_ir;
         let cpu = self.target_cpu(tcx.sess);
         let obj_format = obj_format_for_session(tcx.sess);
         let is_aarch64 = obj_format.is_aarch64();
         let is_macos = matches!(tcx.sess.target.os, rustc_target::spec::Os::MacOs);
+        let use_fork_pool = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && obj_format == ftlc_sys::ObjFormat::ElfX86_64
+            && !merge_cgus
+            && cgus.len() > 1
+            && max_cgu_workers > 1
+            && !dump_ir;
         let enable_avx2 = !is_aarch64 && cpu != "x86-64";
-        let enable_lse = is_aarch64 && (is_macos || cpu.starts_with("apple-") || cpu == "native" || tcx.sess.opts.cg.target_feature.contains("+lse"));
+        let mut enable_lse = is_aarch64
+            && (is_macos
+                || cpu.starts_with("apple-")
+                || (cpu == "native" && linux_cpuinfo_has_atomics()));
+        if is_aarch64 {
+            for feat in tcx.sess.opts.cg.target_feature.split(',') {
+                match feat.trim() {
+                    "+lse" => enable_lse = true,
+                    "-lse" => enable_lse = false,
+                    _ => {}
+                }
+            }
+        }
         let emit_debug_lines = !matches!(tcx.sess.opts.debuginfo, DebugInfo::None);
         let unwind_enabled = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
         let emit_unwind_tables = unwind_enabled

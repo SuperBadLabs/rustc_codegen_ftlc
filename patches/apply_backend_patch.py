@@ -1565,11 +1565,240 @@ patch(
 )
 patch(
     "src/ir/inline.cpp",
+    """        if (Inst* hi = find_call_hi(call)) {
+            if (gi.back()->ops.size() >= 2) {
+                repl_.set(hi, vmap[gi.back()->ops[1]->id]);
+            } else {
+                Inst* z = f_.new_inst(hi->ty == Ty::F64 ? Op::FConst : Op::Const, hi->ty);
+                z->block = call->block;
+                spliced_.push_back(z);
+                splices_.back().n++;
+                repl_.set(hi, z);
+            }
+            if (hi->block != call->block) {
+                hi->block->erase_at(hi->block->index_of(hi));
+            } else {
+                hi->imm = -2;
+            }
+        }""",
+    """        for (Inst* hi : find_all_call_hi(call)) {
+            usize ridx = hi->imm == -1 ? 0 : (hi->imm == 0 ? 1 : usize(hi->imm));
+            if (gi.back()->ops.size() > ridx) {
+                repl_.set(hi, vmap[gi.back()->ops[ridx]->id]);
+            } else {
+                Inst* z = f_.new_inst((hi->ty == Ty::F32 || hi->ty == Ty::F64) ? Op::FConst : Op::Const, hi->ty);
+                z->block = call->block;
+                spliced_.push_back(z);
+                splices_.back().n++;
+                repl_.set(hi, z);
+            }
+            if (hi->block != call->block) {
+                hi->block->erase_at(hi->block->index_of(hi));
+            } else {
+                hi->imm = -2;
+            }
+        }""",
+)
+patch(
+    "src/ir/inline.cpp",
     """        struct RetSite { Block* b; Inst* lo; Inst* hi; };
         Vec<RetSite> rets;""",
-    """        struct RetSite { Block* b; Inst* lo; Inst* hi; };
+    """        struct RetSite { Block* b; Inst* vals[4] = {}; u8 n = 0; };
         Vec<RetSite> rets;
         Vec<Inst*> cloned_calls;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """                if (gi->op == Op::Ret) {
+                    rets.push_back({nb, gi->ops.empty() ? nullptr : gi->ops[0], gi->ops.size() >= 2 ? gi->ops[1] : nullptr});
+                    ni->op = Op::Br;
+                    ni->ty = Ty::None;
+                    ni->ops.clear();
+                }""",
+    """                if (gi->op == Op::Ret) {
+                    RetSite rs;
+                    rs.b = nb;
+                    rs.n = u8(std::min<usize>(gi->ops.size(), 4));
+                    for (u8 ri = 0; ri < rs.n; ++ri) rs.vals[ri] = gi->ops[ri];
+                    rets.push_back(rs);
+                    ni->op = Op::Br;
+                    ni->ty = Ty::None;
+                    ni->ops.clear();
+                }""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        Inst* hi = find_call_hi(call);
+        Block* b = call->block;""",
+    """        Vec<Inst*> his = find_all_call_hi(call);
+        Block* b = call->block;""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        if (hi) hi->block->erase_at(hi->block->index_of(hi));""",
+    """        for (Inst* hi : his) hi->block->erase_at(hi->block->index_of(hi));""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """            if (rets.size() == 1) {
+                result = vmap[rets[0].lo];
+            } else if (rets.empty()) {
+                result = f_.new_inst(call->ty == Ty::F64 ? Op::FConst : Op::Const, call->ty);
+                cont->insert_at(0, result);
+            } else {
+                result = f_.new_inst(Op::Phi, call->ty);
+                for (auto& r : rets) result->ops.push_back(vmap[r.lo]);
+                cont->insert_at(0, result);
+            }""",
+    """            if (rets.size() == 1) {
+                result = vmap[rets[0].vals[0]];
+            } else if (rets.empty()) {
+                result = f_.new_inst((call->ty == Ty::F32 || call->ty == Ty::F64) ? Op::FConst : Op::Const, call->ty);
+                cont->insert_at(0, result);
+            } else {
+                result = f_.new_inst(Op::Phi, call->ty);
+                for (auto& r : rets) result->ops.push_back(vmap[r.vals[0]]);
+                cont->insert_at(0, result);
+            }""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """        if (hi) {
+            Inst* hi_res = nullptr;
+            bool any_hi = std::any_of(rets.begin(), rets.end(), [](const RetSite& r) { return r.hi != nullptr; });
+            if (rets.size() == 1 && rets[0].hi) {
+                hi_res = vmap[rets[0].hi];
+            } else if (rets.empty() || !any_hi) {
+                hi_res = f_.new_inst(hi->ty == Ty::F64 ? Op::FConst : Op::Const, hi->ty);
+                cont->insert_at(0, hi_res);
+            } else {
+                hi_res = f_.new_inst(Op::Phi, hi->ty);
+                for (auto& r : rets) {
+                    Inst* rv = r.hi ? vmap[r.hi] : nullptr;
+                    if (!rv) {
+                        rv = f_.new_inst(hi->ty == Ty::F64 ? Op::FConst : Op::Const, hi->ty);
+                        r.b->insert_at(r.b->insts.size() - 1, rv);
+                    }
+                    hi_res->ops.push_back(rv);
+                }
+                cont->insert_at(0, hi_res);
+            }
+            repl_.set(hi, hi_res);
+        }""",
+    """        for (Inst* hi : his) {
+            usize ridx = hi->imm == -1 ? 0 : (hi->imm == 0 ? 1 : usize(hi->imm));
+            Inst* hi_res = nullptr;
+            bool any_hi = ridx < 4 && std::any_of(rets.begin(), rets.end(), [&](const RetSite& r) { return r.vals[ridx] != nullptr; });
+            if (rets.size() == 1 && ridx < 4 && rets[0].vals[ridx]) {
+                hi_res = vmap[rets[0].vals[ridx]];
+            } else if (rets.empty() || !any_hi) {
+                hi_res = f_.new_inst((hi->ty == Ty::F32 || hi->ty == Ty::F64) ? Op::FConst : Op::Const, hi->ty);
+                cont->insert_at(0, hi_res);
+            } else {
+                hi_res = f_.new_inst(Op::Phi, hi->ty);
+                for (auto& r : rets) {
+                    Inst* rv = (ridx < 4 && r.vals[ridx]) ? vmap[r.vals[ridx]] : nullptr;
+                    if (!rv) {
+                        rv = f_.new_inst((hi->ty == Ty::F32 || hi->ty == Ty::F64) ? Op::FConst : Op::Const, hi->ty);
+                        r.b->insert_at(r.b->insts.size() - 1, rv);
+                    }
+                    hi_res->ops.push_back(rv);
+                }
+                cont->insert_at(0, hi_res);
+            }
+            repl_.set(hi, hi_res);
+        }""",
+)
+patch(
+    "src/ir/inline.cpp",
+    """    Inst* find_call_hi(Inst* call) const {
+        if (!f_.has_call_hi) return nullptr;
+        for (Inst* u : call->block->insts)
+            if (u->op == Op::CallHi && !u->ops.empty() && u->ops[0] == call) return u;
+        for (Block* blk : f_.blocks)
+            if (blk != call->block)
+                for (Inst* u : blk->insts)
+                    if (u->op == Op::CallHi && !u->ops.empty() && u->ops[0] == call) return u;
+        return nullptr;
+    }""",
+    """    Vec<Inst*> find_all_call_hi(Inst* call) const {
+        Vec<Inst*> out;
+        if (!f_.has_call_hi) return out;
+        for (Inst* u : call->block->insts)
+            if (u->op == Op::CallHi && !u->ops.empty() && u->ops[0] == call) out.push_back(u);
+        for (Block* blk : f_.blocks)
+            if (blk != call->block)
+                for (Inst* u : blk->insts)
+                    if (u->op == Op::CallHi && !u->ops.empty() && u->ops[0] == call) out.push_back(u);
+        return out;
+    }
+    Inst* find_call_hi(Inst* call) const {
+        auto v = find_all_call_hi(call);
+        return v.empty() ? nullptr : v[0];
+    }""",
+)
+patch(
+    "src/ir/ir.h",
+    """    bool object_mode = false;""",
+    """    bool object_mode = false;
+    bool a64_lse = false;""",
+)
+patch(
+    "src/backend/funcalloc.h",
+    """inline void place_call_hi_insts(Function& f) {
+    if (!f.has_call_hi) return;
+    for (Block* b : f.blocks)
+        for (usize k = 1; k < b->insts.size(); ++k) {
+            Inst* h = b->insts[k];
+            if (h->op != Op::CallHi || b->insts[k - 1] == h->ops[0]) continue;
+            usize c = k;
+            while (c-- > 0 && b->insts[c] != h->ops[0]) {}
+            if (c >= k) fatal("internal: a call's second result outside the call's block in {}", f.name);
+            b->edit_insts([&](Vec<Inst*>& v) {
+                std::rotate(v.begin() + (c + 1), v.begin() + k,
+                            v.begin() + (k + 1));
+            });
+        }
+}""",
+    """inline void place_call_hi_insts(Function& f) {
+    if (!f.has_call_hi) return;
+    Vec<Pair<Block*, Inst*>> his;
+    for (Block* b : f.blocks)
+        for (Inst* i : b->insts)
+            if (i->op == Op::CallHi && !i->ops.empty()) his.push_back({b, i});
+    for (auto [b, hi] : his) {
+        Inst* call = hi->ops[0];
+        if (!call || !call->block) continue;
+        usize k = b->index_of(hi);
+        if (k >= b->insts.size()) continue;
+        if (call->block != b) {
+            b->erase_at(k);
+            usize ci = call->block->index_of(call);
+            if (ci < call->block->insts.size()) call->block->insert_at(ci + 1, hi);
+        } else {
+            usize ci = b->index_of(call);
+            if (ci < b->insts.size()) {
+                if (ci < k && ci + 1 != k) {
+                    usize p = k;
+                    while (p > ci && b->insts[p - 1]->op == Op::CallHi && !b->insts[p - 1]->ops.empty()
+                           && b->insts[p - 1]->ops[0] == call)
+                        --p;
+                    if (p != ci + 1) {
+                        b->edit_insts([&](Vec<Inst*>& v) {
+                            v.erase(v.begin() + k);
+                            v.insert(v.begin() + ci + 1, hi);
+                        });
+                    }
+                } else if (k < ci) {
+                    b->edit_insts([&](Vec<Inst*>& v) {
+                        v.erase(v.begin() + k);
+                        v.insert(v.begin() + ci, hi);
+                    });
+                }
+            }
+        }
+    }
+}""",
 )
 patch(
     "src/ir/inline.cpp",
@@ -1595,8 +1824,8 @@ patch(
                 auto pos = find(nb->insts, nc);
                 if (pos == nb->insts.end()) continue;
                 auto split_after = pos + 1;
-                if (split_after != nb->insts.end() && (*split_after)->op == Op::CallHi
-                    && !(*split_after)->ops.empty() && (*split_after)->ops[0] == nc)
+                while (split_after != nb->insts.end() && (*split_after)->op == Op::CallHi
+                       && !(*split_after)->ops.empty() && (*split_after)->ops[0] == nc)
                     ++split_after;
                 Block* after = f_.new_block();
                 after->count = nb->count;
@@ -1661,7 +1890,7 @@ patch(
     """    Vec<Pair<u8, i16>> saves;
     Vec<i32> var_off;
 };""",
-    """    Vec<Pair<u8, i16>> saves;
+    """    Vec<Pair<u8, i32>> saves;
     struct EhSite {
         u32 call_start;
         u32 call_end;
@@ -2134,15 +2363,28 @@ inline A64ArgLoc next_a64_arg(Ty t, u8 flags, bool pack_narrow, A64ArgCursor& c)
         return {i32(X8), 0, 8};
     }
     if ((flags & 4) != 0) {
-        // Explicit stack arg (ByVal or Darwin variadic): always 8-byte aligned slot
+        // Explicit stack arg (ByVal, spilled HFA/HVA, or Darwin variadic)
+        if (sz >= 16) {
+            c.off = (c.off + 15u) & ~15u;
+            i32 o = i32(c.off);
+            c.off += 16;
+            return {-1, o, 16};
+        } else if (t == Ty::F32) {
+            c.off = (c.off + 3u) & ~3u;
+            i32 o = i32(c.off);
+            c.off += 4;
+            return {-1, o, 4};
+        }
         c.off = (c.off + 7u) & ~7u;
         i32 o = i32(c.off);
         c.off += 8;
         return {-1, o, 8};
     }
-    if (!fp && (flags & 16) != 0 && !target_os_macos) {
-        // Linux AAPCS64 i128 even-GPR pair alignment
-        if (c.g & 1u) ++c.g;
+    if (!fp && (flags & 16) != 0) {
+        // AAPCS64 i128: Linux requires even-GPR pair; both Linux and Darwin forbid splitting x7 + stack.
+        if constexpr (!target_os_macos) {
+            if (c.g & 1u) ++c.g;
+        }
         if (c.g >= 7u) c.g = 8u;
     }
     if (fp) {
@@ -2156,6 +2398,12 @@ inline A64ArgLoc next_a64_arg(Ty t, u8 flags, bool pack_narrow, A64ArgCursor& c)
         c.off += 16;
         return {-1, o, 16};
     }
+    if (!fp && (flags & 16) != 0) {
+        c.off = (c.off + 15u) & ~15u;
+        i32 o = i32(c.off);
+        c.off += 8;
+        return {-1, o, 8};
+    }
     if (pack_narrow) {
         u32 al = sz;
         c.off = (c.off + al - 1u) & ~(al - 1u);
@@ -2163,11 +2411,7 @@ inline A64ArgLoc next_a64_arg(Ty t, u8 flags, bool pack_narrow, A64ArgCursor& c)
         c.off += sz;
         return {-1, o, sz};
     }
-    if (!fp && (flags & 16) != 0 && !target_os_macos) {
-        c.off = (c.off + 15u) & ~15u;
-    } else {
-        c.off = (c.off + 7u) & ~7u;
-    }
+    c.off = (c.off + 7u) & ~7u;
     i32 o = i32(c.off);
     c.off += 8;
     return {-1, o, 8};
@@ -2192,6 +2436,7 @@ patch(
             bool emit_debug = false, bool emit_unwind = false)
         : FuncAlloc(f, false), mod_(m), out_(out), a_(out.a), optimized_(optimized), long_(long_branches), tests_(short_tests),
           has_eh_(has_eh_edges(f)), dbg_(emit_debug), cfi_(emit_debug || emit_unwind || has_eh_),
+          use_lse_(target_os_macos || (mod_.object_mode ? mod_.a64_lse : a64_lse)),
           bare_(optimized && !keep_fp && !has_eh_edges(f) && !emit_debug && !emit_unwind) {
         if (has_eh_) {
             if (const Vec<EhEdge>* ee = eh_edges_of(f_)) {
@@ -2214,7 +2459,7 @@ patch(
     Inst* tail_ret_ = nullptr;""",
     """    bool frame_ = false, record_ = true;
     bool may_tail_ = false;
-    bool has_eh_ = false, dbg_ = false, cfi_ = false;
+    bool has_eh_ = false, dbg_ = false, cfi_ = false, use_lse_ = true, lp_exc_in_s2_ = false;
     bool facts_ = false, has_call_ = false, needs_fp_ = false, stack_params_ = false, lr_temp_ = false;
     Inst* tail_ret_ = nullptr;
     UnorderedMap<const Inst*, usize> eh_edge_idx_;
@@ -2414,6 +2659,70 @@ patch(
                     || skip_[g->id] != Fold::None || uses_[g->id].size() != 1)
                     continue;""",
 )
+patch(
+    "src/arch/a64/codegen.cpp",
+    """                if (u->block == b && (mem_user(u, g) || (skip_[u->id] == Fold::Address && u->ops[0] == g && u->ops[1]->op == Op::Const)))
+                    skip_[g->id] = Fold::Page;""",
+    """                if (u->block == b && (mem_user(u, g) || (skip_[u->id] == Fold::Address && u->ops[0] == g && u->ops[1]->op == Op::Const))) {
+                    i64 k = (skip_[u->id] == Fold::Address && u->ops[1]->op == Op::Const) ? u->ops[1]->imm : 0;
+                    if (!(target_os_macos && mod_.object_mode) || (k >= -0x7FF000 && k <= 0x7FF000))
+                        skip_[g->id] = Fold::Page;
+                }""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """    bool wrappable() const { return opt_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }""",
+    """    bool wrappable() const { return opt_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp && !cfi_ && !has_eh_; }""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        auto wanted = [](const Inst* c) {
+            return c->op == Op::Const || c->op == Op::FConst || c->op == Op::GlobalAddr || c->op == Op::StrAddr;
+        };""",
+    """        auto wanted = [&](const Inst* c) {
+            if (is_obj_tls_call(c)) return false;
+            return c->op == Op::Const || c->op == Op::FConst || c->op == Op::GlobalAddr || c->op == Op::StrAddr;
+        };""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            case Op::ZExt: {
+                u32 d = D(i, S0), r = R(x, S0);
+                if (d != r) a_.ins(mov_reg(1, d, r));
+                return done(i, d);
+            }""",
+    """            case Op::ZExt: {
+                u32 d = D(i, S0), r = R(x, S0);
+                if (x->ty == Ty::I32 || d != r) a_.ins(mov_reg(x->ty == Ty::I32 ? 0 : 1, d, r));
+                return done(i, d);
+            }""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            e = R(i->ops[0], !a64_lse ? X18 : d);""",
+    """            e = R(i->ops[0], !use_lse_ ? X18 : d);""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        if (!a64_lse) slow.back = a_.pos(), slow_.push_back(slow);""",
+    """        if (!use_lse_) slow.back = a_.pos(), slow_.push_back(slow);""",
+)
+patch(
+    "src/arch/a64/codegen.cpp",
+    """            if (moves_at_entry(b)) edge_moves(b->preds[0], b, false);""",
+    """            lp_exc_in_s2_ = false;
+            if (has_eh_ && b->in_handler && (moves_at_entry(b) || (!entry_loads_.empty() && !entry_loads_[b->id].empty()))) {
+                for (Inst* ci : b->insts) {
+                    if (ci->dead || ci->op == Op::Phi) continue;
+                    if (ci->op == Op::Syscall && asm_kind(ci) == AsmOp::EhExcPtr && live(ci)) {
+                        a_.ins(mov_reg(1, S2, X0));
+                        lp_exc_in_s2_ = true;
+                    }
+                    break;
+                }
+            }
+            if (moves_at_entry(b)) edge_moves(b->preds[0], b, false);""",
+)
 
 patch(
     "src/arch/a64/codegen.cpp",
@@ -2471,13 +2780,13 @@ patch(
         a_.ins(mov_sp(FP, SP));
         save_regs(false, FP, 16);
         if (cfi_ && out_.dbg) {
-            out_.dbg->saves.push_back({29, i16(-i32(upper_))});
-            out_.dbg->saves.push_back({30, i16(-i32(upper_) + 8)});
+            out_.dbg->saves.push_back({29, i32(-i32(upper_))});
+            out_.dbg->saves.push_back({30, i32(-i32(upper_) + 8)});
             for (const SavedPair& p : saved_) {
                 u8 base_reg = p.fp ? 64 : 0;
-                out_.dbg->saves.push_back({u8(base_reg + p.a), i16(-i32(upper_) + 16 + p.at)});
+                out_.dbg->saves.push_back({u8(base_reg + p.a), i32(-i32(upper_) + 16 + p.at)});
                 if (p.b != no_pair)
-                    out_.dbg->saves.push_back({u8(base_reg + p.b), i16(-i32(upper_) + 16 + p.at + 8)});
+                    out_.dbg->saves.push_back({u8(base_reg + p.b), i32(-i32(upper_) + 16 + p.at + 8)});
             }
             out_.dbg->cfi.push_back({u32(a_.pos()), i32(upper_), 29, 1});
         }
@@ -2493,6 +2802,8 @@ patch(
     }""",
     """    static i32 result_reg(const Inst* first, const Inst* second) {
         if (!second) return in_v(first->ty) ? V : 0;
+        if (second->op == Op::CallHi && second->imm == -1)
+            return in_v(second->ty) ? V : 0;
         if (second->op == Op::CallHi && second->imm > 0)
             return (in_v(second->ty) ? V : 0) + i32(second->imm);
         bool same = in_v(first->ty) == in_v(second->ty);
@@ -2592,10 +2903,14 @@ patch(
                 moves.push_back({al.reg, loc_of(o), o});
                 continue;
             }
-            i32 l = loc_of(o);
+            bool fp = in_v(o->ty);
             u32 ssz = a64_size_log2(al.size);
-            if (l >= V) mem_access(pack_narrow ? max<u32>(2, ssz) : 3, 0, true, u32(l - V), SP, al.stack_off);
-            else mem_access(ssz, 0, false, R(o, S0), SP, al.stack_off);
+            if (fp) {
+                u32 fsz = (al.size == 4) ? 2 : (al.size == 16 ? 4 : 3);
+                mem_access(fsz, 0, true, F(o, FS0), SP, al.stack_off);
+            } else {
+                mem_access(ssz, 0, false, R(o, S0), SP, al.stack_off);
+            }
         }
         if (indirect) {
             // Place fn ptr in T0 (x9): caller-saved, never an arg reg (x0..x8), never clobbered by move()/parallel()/epilogue().
@@ -2603,7 +2918,8 @@ patch(
         }
         parallel(moves);
         Inst* r = next_inst(i);
-        bool host_int = !indirect && target_os_macos && i->callee->undefined && i->ty == Ty::I32;
+        bool host_int = mod_.object_mode ? (i->ty == Ty::I32 && (indirect || i->callee->undefined))
+                                         : (target_os_macos && i->callee->undefined && i->ty == Ty::I32);
         if (tail_call(i)) {
             if (indirect) {
                 epilogue(false);
@@ -2671,7 +2987,8 @@ patch(
         switch (k) {
             case AsmOp::EhEdgeCheck: return;
             case AsmOp::EhExcPtr:
-                if (live(i)) move(loc_[i->id], X0, i);
+                if (live(i)) move(loc_[i->id], lp_exc_in_s2_ ? S2 : X0, i);
+                lp_exc_in_s2_ = false;
                 return;
             case AsmOp::Pause:""",
 )
@@ -2686,7 +3003,7 @@ patch(
             slow.at = a_.pos();
             a_.ins(long_ ? b(0) : cbz(0, t, 0));
         }""",
-    """        if (!a64_lse) {
+    """        if (!use_lse_) {
             if (mod_.object_mode) {
                 slow.at = a_.pos();
                 a_.ins(b(0));
@@ -2699,6 +3016,20 @@ patch(
                 a_.ins(long_ ? b(0) : cbz(0, t, 0));
             }
         }""",
+)
+
+patch(
+    "src/arch/a64/codegen.cpp",
+    """        switch (k) {
+            case AsmOp::AtomicXchg: a_.ins(swpal(size, v, d, p) & ~weaker); break;""",
+    """        if (!use_lse_ && mod_.object_mode) {
+            slow.back = a_.pos();
+            slow_.push_back(slow);
+            atomic_result(i, d, false);
+            return;
+        }
+        switch (k) {
+            case AsmOp::AtomicXchg: a_.ins(swpal(size, v, d, p) & ~weaker); break;""",
 )
 
 patch(
@@ -2718,7 +3049,7 @@ patch(
                     a_.ins(cbz(0, S0, 12));
                     a_.ins(caspal(4, 6, 1));
                     a_.ins(b(11 * 4));""",
-    """                if (!a64_lse) {
+    """                if (!use_lse_) {
                     if (!mod_.object_mode) {
                         lse_test(S0);
                         a_.ins(cbz(0, S0, 12));
@@ -2851,11 +3182,12 @@ patch(
         parallel(moves);
         for (auto sa : stack) {
             i32 l = loc_[sa.inst->id];
-            bool fp = l >= V || is_fp(sa.inst->ty);
+            bool fp = l >= V || in_v(sa.inst->ty);
             u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : (fp ? FS0 : S0);
-            u32 ssz = fp ? (pack_narrow ? max<u32>(2, a64_size_log2(sa.size)) : 3) : a64_size_log2(sa.size);
+            u32 raw_sz = a64_size_log2(sa.size);
+            u32 ssz = fp ? ((sa.size == 4) ? 2 : (sa.size == 16 ? 4 : 3)) : raw_sz;
             mem_access(ssz, 1, fp, r, record_ ? FP : SP, i64(upper_ + (record_ ? 0 : lower_)) + sa.off);
-            if (l < 0) mem_access(3, 0, fp, r, SP, slot_off(l));
+            if (l < 0) mem_access(ssz == 4 ? 4 : 3, 0, fp, r, SP, slot_off(l));
         }
     }""",
 )

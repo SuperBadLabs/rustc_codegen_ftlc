@@ -994,6 +994,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         };
 
         // Pattern 1: linear chain bb0 -> bb1 -> ... -> bb_N where each bb_k calls integer_min/integer_max
+        if !self.cx.is_aarch64 {
         if let Some((is_max, lane_ty, signed, n_lanes, root_a, root_b, dst_local)) =
             self.match_linear_minmax_chain()
         {
@@ -1045,8 +1046,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             return true;
         }
+        }
 
         // Pattern 2: linear chain of `if a[k] <= b[k] { !0 } else { 0 }` diamonds feeding Array aggregate
+        if !self.cx.is_aarch64 {
         if let Some((lane_ty, signed, root_a, root_b, dst_local)) = self.match_linear_cmple_chain() {
             if !valid_arg_root(&root_a) || !valid_arg_root(&root_b) {
                 return false;
@@ -1090,6 +1093,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             return true;
         }
+        }
 
         // Pattern 3: linear chain of {Add,Sub,Mul}WithOverflow + elided overflow Assert
         if !self.cx.tcx.sess.overflow_checks() {
@@ -1126,7 +1130,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         // Pattern 4: linear chain of {Shr,Shl} + elided overflow Assert
         // Emit compact uniform-splat fast path + cold scalar loop fallback so FTLC inlines
         // and folds e.g. `u16x16 >> u16x16::splat(8)` straight to `vpsrlw $8, %ymm0, %ymm0`.
-        if !self.cx.tcx.sess.overflow_checks() {
+        if !self.cx.tcx.sess.overflow_checks() && !self.cx.is_aarch64 {
             if let Some((shift_op, lane_ty, elem_sz, signed, n_lanes, root_a, root_b, dst_local)) =
                 self.match_linear_shift_chain()
             {
@@ -1150,9 +1154,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             FtlcTy::I64 => 63i64,
                             _ => return false,
                         };
-                        if self.cx.is_aarch64 {
-                            return false;
-                        }
                         let vb = self.emit_load(vty, vty, false, pb.ptr, b_align);
                         let (low_ty, low_kind) = if matches!(lane_ty, FtlcTy::I64) {
                             (FtlcTy::I64, VTOINT_LOW64)

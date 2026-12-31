@@ -156,7 +156,7 @@ typedef struct FtlcCfiRow {
 
 typedef struct FtlcCfiSave {
     uint8_t dwarf_reg;
-    int16_t cfa_off;
+    int32_t cfa_off;
 } FtlcCfiSave;
 
 typedef struct FtlcEhSite {

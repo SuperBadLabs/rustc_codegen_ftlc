@@ -32,6 +32,18 @@ pub fn simd_ftlc_ty(size: Size, allow_v256: bool) -> Option<FtlcTy> {
     }
 }
 
+pub fn simd_abi_ftlc_ty(size: Size, is_aarch64: bool) -> Option<FtlcTy> {
+    match size.bytes() {
+        1 => Some(FtlcTy::I8),
+        2 => Some(FtlcTy::I16),
+        4 => Some(FtlcTy::I32),
+        8 => Some(if is_aarch64 { FtlcTy::F64 } else { FtlcTy::I64 }),
+        16 => Some(FtlcTy::V128),
+        32 if !is_aarch64 => Some(FtlcTy::V256),
+        _ => None,
+    }
+}
+
 pub fn scalar_to_ftlc_ty(s: Scalar) -> FtlcTy {
     match s.primitive() {
         Primitive::Bool => FtlcTy::I8,
@@ -59,6 +71,10 @@ pub fn scalar_is_signed(s: Scalar) -> bool {
 
 pub fn is_float_ty(t: FtlcTy) -> bool {
     matches!(t, FtlcTy::F32 | FtlcTy::F64)
+}
+
+pub fn is_hfa_or_hva_ty(t: FtlcTy) -> bool {
+    matches!(t, FtlcTy::F32 | FtlcTy::F64 | FtlcTy::V128)
 }
 
 pub fn layout_scalar_ty<'tcx>(layout: TyAndLayout<'tcx>) -> Option<FtlcTy> {
@@ -96,6 +112,7 @@ pub struct ParamAliasAttr {
     pub deref_bytes: u32,
     pub on_stack: bool,
     pub align_even: bool,
+    pub sext_narrow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -128,11 +145,19 @@ fn reg_to_ftlc_ty(r: Reg) -> FtlcTy {
     }
 }
 
-fn cast_target_regs(dl: &TargetDataLayout, cast: &CastTarget, is_aarch64: bool) -> Vec<FtlcTy> {
+fn cast_target_regs(dl: &TargetDataLayout, cast: &CastTarget, is_aarch64: bool) -> Vec<(FtlcTy, bool)> {
     let mut regs = Vec::new();
+    let push_reg = |regs: &mut Vec<(FtlcTy, bool)>, r: Reg| {
+        if r.kind == RegKind::Integer && r.size.bytes() == 16 {
+            regs.push((FtlcTy::I64, is_aarch64));
+            regs.push((FtlcTy::I64, false));
+        } else {
+            regs.push((reg_to_ftlc_ty(r), false));
+        }
+    };
     for &r in &cast.prefix {
         if r.size.bytes() > 0 {
-            regs.push(reg_to_ftlc_ty(r));
+            push_reg(&mut regs, r);
         }
     }
     let unit_sz = cast.rest.unit.size.bytes();
@@ -149,17 +174,17 @@ fn cast_target_regs(dl: &TargetDataLayout, cast: &CastTarget, is_aarch64: bool) 
         while rem > 0 {
             let chunk = rem.min(step_sz);
             let r = Reg { kind: cast.rest.unit.kind, size: Size::from_bytes(chunk) };
-            regs.push(reg_to_ftlc_ty(r));
+            push_reg(&mut regs, r);
             rem -= chunk;
         }
     }
     if regs.is_empty() {
         let sz = cast.size(dl).bytes();
         if sz > 0 && sz <= 8 {
-            regs.push(int_ty_for_size(Size::from_bytes(sz)));
+            regs.push((int_ty_for_size(Size::from_bytes(sz)), false));
         } else if sz > 8 && sz <= 16 {
-            regs.push(FtlcTy::I64);
-            regs.push(int_ty_for_size(Size::from_bytes(sz - 8)));
+            regs.push((FtlcTy::I64, false));
+            regs.push((int_ty_for_size(Size::from_bytes(sz - 8)), false));
         }
     }
     regs
@@ -174,9 +199,10 @@ pub fn lower_fn_abi<'tcx, T>(
     let mut ftlc_params = Vec::new();
     let mut param_attrs = Vec::new();
     let mut sret_size = 0u32;
-    let align_i128_even = is_aarch64 && !is_macos;
+    let align_i128_even = is_aarch64;
     let darwin_varargs = fn_abi.c_variadic && is_aarch64 && is_macos;
     let fixed_count = fn_abi.fixed_count as usize;
+    let mut fpr_used: usize = 0;
     let push_sret = |ftlc_params: &mut Vec<FtlcTy>, param_attrs: &mut Vec<ParamAliasAttr>, sz: u32| {
         ftlc_params.push(FtlcTy::I64);
         param_attrs.push(ParamAliasAttr {
@@ -185,6 +211,7 @@ pub fn lower_fn_abi<'tcx, T>(
             deref_bytes: sz,
             on_stack: false,
             align_even: false,
+            sext_narrow: false,
         });
     };
     let (ret, ret_ftlc_ty, has_sret) = match &fn_abi.ret.mode {
@@ -198,7 +225,7 @@ pub fn lower_fn_abi<'tcx, T>(
                 (RetAbi::Direct(t), t, false)
             }
             BackendRepr::SimdVector { .. } => {
-                if let Some(t) = simd_ftlc_ty(fn_abi.ret.layout.size, !is_aarch64) {
+                if let Some(t) = simd_abi_ftlc_ty(fn_abi.ret.layout.size, is_aarch64) {
                     (RetAbi::Direct(t), t, false)
                 } else {
                     sret_size = fn_abi.ret.layout.size.bytes().min(u32::MAX as u64) as u32;
@@ -228,12 +255,12 @@ pub fn lower_fn_abi<'tcx, T>(
             let regs = cast_target_regs(dl, cast, is_aarch64);
             match regs.as_slice() {
                 [] => (RetAbi::Void, FtlcTy::None, false),
-                [t] => (RetAbi::Direct(*t), *t, false),
-                [ta, tb] => (RetAbi::Pair(*ta, *tb), *ta, false),
-                [t0, t1, t2] if is_aarch64 && regs.iter().all(|&t| is_float_ty(t)) => {
+                [(t, _)] => (RetAbi::Direct(*t), *t, false),
+                [(ta, _), (tb, _)] => (RetAbi::Pair(*ta, *tb), *ta, false),
+                [(t0, _), (t1, _), (t2, _)] if is_aarch64 && regs.iter().all(|&(t, _)| is_hfa_or_hva_ty(t)) => {
                     (RetAbi::Multi([*t0, *t1, *t2, FtlcTy::None], 3), *t0, false)
                 }
-                [t0, t1, t2, t3] if is_aarch64 && regs.iter().all(|&t| is_float_ty(t)) => {
+                [(t0, _), (t1, _), (t2, _), (t3, _)] if is_aarch64 && regs.iter().all(|&(t, _)| is_hfa_or_hva_ty(t)) => {
                     (RetAbi::Multi([*t0, *t1, *t2, *t3], 4), *t0, false)
                 }
                 _ => {
@@ -265,6 +292,7 @@ pub fn lower_fn_abi<'tcx, T>(
             },
             on_stack: false,
             align_even: false,
+            sext_narrow: false,
         }
     };
 
@@ -290,15 +318,25 @@ pub fn lower_fn_abi<'tcx, T>(
                 }
                 BackendRepr::Scalar(s) => {
                     let t = scalar_to_ftlc_ty(s);
+                    if !force_stack && is_hfa_or_hva_ty(t) {
+                        fpr_used = (fpr_used + 1).min(8);
+                    }
                     let is_ptr = matches!(s.primitive(), rustc_abi::Primitive::Pointer(_));
                     ftlc_params.push(t);
                     let mut pa = if is_ptr { attr_for_ptr(attrs, t) } else { ParamAliasAttr::default() };
                     pa.on_stack |= force_stack;
+                    pa.sext_narrow = is_aarch64
+                        && is_macos
+                        && matches!(t, FtlcTy::I8 | FtlcTy::I16)
+                        && matches!(attrs.arg_ext, Some(ext) if ext.signedness == Signedness::Signed);
                     param_attrs.push(pa);
                     args.push(ArgAbiKind::Direct(t));
                 }
                 BackendRepr::SimdVector { .. } => {
-                    if let Some(t) = simd_ftlc_ty(arg.layout.size, !is_aarch64) {
+                    if let Some(t) = simd_abi_ftlc_ty(arg.layout.size, is_aarch64) {
+                        if !force_stack && is_hfa_or_hva_ty(t) {
+                            fpr_used = (fpr_used + 1).min(8);
+                        }
                         ftlc_params.push(t);
                         param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
                         args.push(ArgAbiKind::Direct(t));
@@ -310,6 +348,7 @@ pub fn lower_fn_abi<'tcx, T>(
                             deref_bytes: arg.layout.size.bytes().min(u32::MAX as u64) as u32,
                             on_stack: force_stack,
                             align_even: false,
+                            sext_narrow: false,
                         });
                         args.push(ArgAbiKind::Indirect {
                             size: arg.layout.size.bytes(),
@@ -341,6 +380,9 @@ pub fn lower_fn_abi<'tcx, T>(
                             });
                             param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
                         } else {
+                            if !force_stack && is_hfa_or_hva_ty(ta) {
+                                fpr_used = (fpr_used + 1).min(8);
+                            }
                             let a_ptr = matches!(a.primitive(), rustc_abi::Primitive::Pointer(_));
                             ftlc_params.push(ta);
                             let mut pa = if a_ptr { attr_for_ptr(a_attrs, ta) } else { ParamAliasAttr::default() };
@@ -357,6 +399,9 @@ pub fn lower_fn_abi<'tcx, T>(
                             });
                             param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
                         } else {
+                            if !force_stack && is_hfa_or_hva_ty(tb) {
+                                fpr_used = (fpr_used + 1).min(8);
+                            }
                             let b_ptr = matches!(b.primitive(), rustc_abi::Primitive::Pointer(_));
                             ftlc_params.push(tb);
                             let mut pa = if b_ptr { attr_for_ptr(b_attrs, tb) } else { ParamAliasAttr::default() };
@@ -382,6 +427,14 @@ pub fn lower_fn_abi<'tcx, T>(
                     ),
                     _ => (FtlcTy::I64, FtlcTy::I64, false, false),
                 };
+                if !force_stack {
+                    if is_hfa_or_hva_ty(ta) {
+                        fpr_used = (fpr_used + 1).min(8);
+                    }
+                    if is_hfa_or_hva_ty(tb) {
+                        fpr_used = (fpr_used + 1).min(8);
+                    }
+                }
                 ftlc_params.push(ta);
                 ftlc_params.push(tb);
                 let mut pa = if a_ptr { attr_for_ptr(a_attrs, ta) } else { ParamAliasAttr::default() };
@@ -394,31 +447,66 @@ pub fn lower_fn_abi<'tcx, T>(
             }
             PassMode::Cast { cast, .. } => {
                 let regs = cast_target_regs(dl, cast, is_aarch64);
+                let is_hfa_hva = is_aarch64
+                    && regs.len() >= 2
+                    && regs.iter().all(|&(t, _)| is_hfa_or_hva_ty(t));
+                let hfa_on_stack = if is_hfa_hva {
+                    if force_stack || fpr_used + regs.len() > 8 {
+                        if !force_stack {
+                            fpr_used = 8;
+                        }
+                        true
+                    } else {
+                        fpr_used += regs.len();
+                        false
+                    }
+                } else {
+                    if !force_stack {
+                        for &(t, _) in &regs {
+                            if is_hfa_or_hva_ty(t) {
+                                fpr_used = (fpr_used + 1).min(8);
+                            }
+                        }
+                    }
+                    force_stack
+                };
                 match regs.as_slice() {
                     [] => args.push(ArgAbiKind::Ignore),
-                    [t] => {
+                    [(t, ev)] => {
                         ftlc_params.push(*t);
-                        param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
+                        param_attrs.push(ParamAliasAttr {
+                            on_stack: force_stack,
+                            align_even: *ev && !force_stack,
+                            ..ParamAliasAttr::default()
+                        });
                         args.push(ArgAbiKind::Direct(*t));
                     }
-                    [ta, tb] => {
+                    [(ta, eva), (tb, evb)] => {
                         ftlc_params.push(*ta);
                         ftlc_params.push(*tb);
-                        param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
-                        param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
+                        param_attrs.push(ParamAliasAttr {
+                            on_stack: hfa_on_stack,
+                            align_even: *eva && !hfa_on_stack,
+                            ..ParamAliasAttr::default()
+                        });
+                        param_attrs.push(ParamAliasAttr {
+                            on_stack: hfa_on_stack,
+                            align_even: *evb && !hfa_on_stack,
+                            ..ParamAliasAttr::default()
+                        });
                         args.push(ArgAbiKind::Pair(*ta, *tb));
                     }
-                    [t0, t1, t2] if is_aarch64 && regs.iter().all(|&t| is_float_ty(t)) => {
+                    [(t0, _), (t1, _), (t2, _)] if is_hfa_hva => {
                         for &t in &[*t0, *t1, *t2] {
                             ftlc_params.push(t);
-                            param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
+                            param_attrs.push(ParamAliasAttr { on_stack: hfa_on_stack, ..ParamAliasAttr::default() });
                         }
                         args.push(ArgAbiKind::Multi([*t0, *t1, *t2, FtlcTy::None], 3));
                     }
-                    [t0, t1, t2, t3] if is_aarch64 && regs.iter().all(|&t| is_float_ty(t)) => {
+                    [(t0, _), (t1, _), (t2, _), (t3, _)] if is_hfa_hva => {
                         for &t in &[*t0, *t1, *t2, *t3] {
                             ftlc_params.push(t);
-                            param_attrs.push(ParamAliasAttr { on_stack: force_stack, ..ParamAliasAttr::default() });
+                            param_attrs.push(ParamAliasAttr { on_stack: hfa_on_stack, ..ParamAliasAttr::default() });
                         }
                         args.push(ArgAbiKind::Multi([*t0, *t1, *t2, *t3], 4));
                     }
@@ -430,6 +518,7 @@ pub fn lower_fn_abi<'tcx, T>(
                             deref_bytes: arg.layout.size.bytes().min(u32::MAX as u64) as u32,
                             on_stack: force_stack,
                             align_even: false,
+                            sext_narrow: false,
                         });
                         args.push(ArgAbiKind::Indirect {
                             size: arg.layout.size.bytes(),
@@ -451,6 +540,7 @@ pub fn lower_fn_abi<'tcx, T>(
                             deref_bytes: 0,
                             on_stack: true,
                             align_even: false,
+                            sext_narrow: false,
                         });
                     }
                     args.push(ArgAbiKind::ByVal { size: sz, align, qwords });
@@ -462,6 +552,7 @@ pub fn lower_fn_abi<'tcx, T>(
                         deref_bytes: sz.min(u32::MAX as u64) as u32,
                         on_stack: force_stack,
                         align_even: false,
+                        sext_narrow: false,
                     });
                     args.push(ArgAbiKind::Indirect { size: sz, align });
                 }

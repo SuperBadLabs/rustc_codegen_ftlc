@@ -786,16 +786,21 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let is_fp = abi::is_float_ty(et);
                 if let Some(vty) = self.native_vec_ty(al.size.bytes()) {
                     let ymm = if vty == FtlcTy::V256 { YMM3 } else { 0 };
-                    let native_bop = match (name, is_fp) {
-                        ("simd_and", false) => Some(BinOp::And),
-                        ("simd_or", false) => Some(BinOp::Or),
-                        ("simd_xor", false) => Some(BinOp::Xor),
-                        ("simd_add", false) => Some(BinOp::Add),
-                        ("simd_add", true) => Some(BinOp::FAdd),
-                        ("simd_sub", false) => Some(BinOp::Sub),
-                        ("simd_sub", true) => Some(BinOp::FSub),
-                        ("simd_mul", true) => Some(BinOp::FMul),
-                        _ => None,
+                    let a64_f64x2 = self.cx.is_aarch64 && et == FtlcTy::F64 && vty == FtlcTy::V128;
+                    let native_bop = if a64_f64x2 {
+                        None
+                    } else {
+                        match (name, is_fp) {
+                            ("simd_and", false) => Some(BinOp::And),
+                            ("simd_or", false) => Some(BinOp::Or),
+                            ("simd_xor", false) => Some(BinOp::Xor),
+                            ("simd_add", false) => Some(BinOp::Add),
+                            ("simd_add", true) => Some(BinOp::FAdd),
+                            ("simd_sub", false) => Some(BinOp::Sub),
+                            ("simd_sub", true) => Some(BinOp::FSub),
+                            ("simd_mul", true) => Some(BinOp::FMul),
+                            _ => None,
+                        }
                     };
                     if let Some(bop) = native_bop {
                         let (a, _) = self.val_as_vec(av, al);
@@ -1286,10 +1291,23 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let esz = ty_byte_size(et) as i64;
                 let mut acc = self.emit_load(et, et, signed, ap, esz as u32);
                 let is_fp = abi::is_float_ty(et);
+                let fp_fn = if is_fp {
+                    let cname = match (is_max, et) {
+                        (true, FtlcTy::F32) => "fmaxf",
+                        (true, _) => "fmax",
+                        (false, FtlcTy::F32) => "fminf",
+                        (false, _) => "fmin",
+                    };
+                    Some(self.cx.get_or_declare_extern_c(cname, et, &[et, et]))
+                } else {
+                    None
+                };
                 for i in 1..n {
                     let lane = self.emit_load(et, et, signed, self.emit_ptr_add(ap, i as i64 * esz), esz as u32);
-                    acc = if is_fp {
-                        self.emit_binop(if is_max { BinOp::FMax } else { BinOp::FMin }, et, acc, lane)
+                    acc = if let Some(f) = fp_fn {
+                        unsafe {
+                            (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, et as u8, [acc, lane].as_ptr(), 2)
+                        }
                     } else {
                         let cmp_op = match (is_max, signed) {
                             (true, true) => BinOp::Sgt,
@@ -1297,7 +1315,15 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             (false, true) => BinOp::Slt,
                             (false, false) => BinOp::Ult,
                         };
-                        let cond = self.emit_binop(cmp_op, FtlcTy::I32, lane, acc);
+                        let (l_cmp, a_cmp) = if matches!(et, FtlcTy::I8 | FtlcTy::I16) {
+                            (
+                                self.coerce_int(lane, et, FtlcTy::I32, signed),
+                                self.coerce_int(acc, et, FtlcTy::I32, signed),
+                            )
+                        } else {
+                            (lane, acc)
+                        };
+                        let cond = self.emit_binop(cmp_op, FtlcTy::I32, l_cmp, a_cmp);
                         unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, et as u8, cond, lane, acc) }
                     };
                 }
@@ -1557,10 +1583,27 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     ("simd_fmax", true, _) => BinOp::FMax,
                     _ => return false,
                 };
+                let fp_minmax = if self.cx.is_aarch64 && is_fp && matches!(name, "simd_fmin" | "simd_fmax") {
+                    let cname = match (name, et) {
+                        ("simd_fmax", FtlcTy::F32) => "fmaxf",
+                        ("simd_fmax", _) => "fmax",
+                        (_, FtlcTy::F32) => "fminf",
+                        _ => "fmin",
+                    };
+                    Some(self.cx.get_or_declare_extern_c(cname, et, &[et, et]))
+                } else {
+                    None
+                };
                 for i in 0..n {
                     let a_l = self.emit_load(et, et, signed, self.emit_ptr_add(ap, i as i64 * esz), esz as u32);
                     let b_l = self.emit_load(et, et, signed, self.emit_ptr_add(bp, i as i64 * esz), esz as u32);
-                    let r = self.emit_binop(bop, et, a_l, b_l);
+                    let r = if let Some(f) = fp_minmax {
+                        unsafe {
+                            (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, et as u8, [a_l, b_l].as_ptr(), 2)
+                        }
+                    } else {
+                        self.emit_binop(bop, et, a_l, b_l)
+                    };
                     self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), r, esz as u32);
                 }
                 true
@@ -1658,20 +1701,17 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let ap = self.val_as_ptr(av, al);
                     let bp = self.val_as_ptr(bv, bl);
                     let tbl_buf = unsafe { (self.api.emit_entry_alloca)(self.ftlc_fn, 32, 16) };
-                    self.emit_memcopy(tbl_buf, ap, n, 8);
+                    self.emit_memcopy(tbl_buf, ap, 16, 8);
                     let z64 = self.emit_const(FtlcTy::I64, 0);
                     self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 16), z64, 8);
                     self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 24), z64, 8);
-                    if n == 8 {
-                        self.emit_store(FtlcTy::I64, self.emit_ptr_add(tbl_buf, 8), z64, 8);
-                    }
-                    let c_n = self.emit_const(FtlcTy::I32, n);
+                    let c_16 = self.emit_const(FtlcTy::I32, 16);
                     let mut out = Vec::with_capacity(n as usize);
                     for i in 0..n {
                         let idx_b = self.emit_load(FtlcTy::I8, FtlcTy::I8, false, self.emit_ptr_add(bp, i), 1);
                         let idx32 = self.coerce_int(idx_b, FtlcTy::I8, FtlcTy::I32, false);
-                        let in_range = self.emit_binop(BinOp::Ult, FtlcTy::I32, idx32, c_n);
-                        let clamped = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, in_range, idx32, c_n) };
+                        let in_range = self.emit_binop(BinOp::Ult, FtlcTy::I32, idx32, c_16);
+                        let clamped = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, in_range, idx32, c_16) };
                         let off = self.coerce_int(clamped, FtlcTy::I32, FtlcTy::I64, false);
                         let p = self.emit_binop(BinOp::Add, FtlcTy::I64, tbl_buf, off);
                         out.push(self.emit_load(FtlcTy::I8, FtlcTy::I8, false, p, 1));
@@ -1738,7 +1778,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let (vv, vl) = self.lower_operand(&args[1].node);
                     let (ci, ct) = self.val_as_scalar(cv, cl);
                     let (vi, vt) = self.val_as_scalar(vv, vl);
-                    let c64 = self.coerce_int(ci, ct, FtlcTy::I64, false);
+                    let c64 = self.emit_binop(
+                        BinOp::And,
+                        FtlcTy::I64,
+                        self.coerce_int(ci, ct, FtlcTy::I64, false),
+                        self.emit_const(FtlcTy::I64, 0xFFFF_FFFFi64),
+                    );
                     let v64 = self.coerce_int(vi, vt, FtlcTy::I64, false);
                     let vm = if nbits == 64 {
                         v64
@@ -2223,14 +2268,34 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let ap = self.val_as_ptr(av, al);
                     let bp = self.val_as_ptr(bv, bl);
                     let k = self.emit_fconst(et, if is_rsqrt { 3.0 } else { 2.0 });
+                    let spec_val = self.emit_fconst(et, if is_rsqrt { 1.5 } else { 2.0 });
                     let half = self.emit_fconst(et, 0.5);
+                    let fma_name = if is_f64 { "fma" } else { "fmaf" };
+                    let fma_fn = self.cx.get_or_declare_extern_c(fma_name, et, &[et, et, et]);
                     let mut out = Vec::with_capacity(lanes as usize);
                     for i in 0..lanes {
                         let x = self.emit_load(et, et, false, self.emit_ptr_add(ap, i * esz), esz as u32);
                         let y = self.emit_load(et, et, false, self.emit_ptr_add(bp, i * esz), esz as u32);
+                        let nx = self.emit_unop(UnOp::FNeg, et, x);
+                        let diff = unsafe {
+                            (self.api.emit_call)(self.ftlc_fn, self.cur_bb, fma_fn, et as u8, [nx, y, k].as_ptr(), 3)
+                        };
+                        let raw = if is_rsqrt { self.emit_binop(BinOp::FMul, et, diff, half) } else { diff };
+                        // AArch64 FRECPS/FRSQRTS: (0.0, +-Inf) -> 2.0 / 1.5 rather than NaN
                         let prod = self.emit_binop(BinOp::FMul, et, x, y);
-                        let diff = self.emit_binop(BinOp::FSub, et, k, prod);
-                        out.push(if is_rsqrt { self.emit_binop(BinOp::FMul, et, diff, half) } else { diff });
+                        let prod_nan = self.emit_binop(BinOp::FNe, FtlcTy::I32, prod, prod);
+                        let x_ok = self.emit_binop(BinOp::FEq, FtlcTy::I32, x, x);
+                        let y_ok = self.emit_binop(BinOp::FEq, FtlcTy::I32, y, y);
+                        let is_zero_inf = self.emit_binop(
+                            BinOp::And,
+                            FtlcTy::I32,
+                            prod_nan,
+                            self.emit_binop(BinOp::And, FtlcTy::I32, x_ok, y_ok),
+                        );
+                        let res = unsafe {
+                            (self.api.emit_select)(self.ftlc_fn, self.cur_bb, et as u8, is_zero_inf, spec_val, raw)
+                        };
+                        out.push(res);
                     }
                     for (i, v) in out.into_iter().enumerate() {
                         self.emit_store(et, self.emit_ptr_add(dst.ptr, i as i64 * esz), v, esz as u32);
@@ -2384,13 +2449,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     let ap = self.val_as_ptr(av, al);
                     let bp = self.val_as_ptr(bv, bl);
                     let cp = self.val_as_ptr(cv, cl);
-                    let c_min = self.emit_const(FtlcTy::I32, i32::MIN as i64);
-                    let c_max = self.emit_const(FtlcTy::I32, i32::MAX as i64);
                     let c_lo64 = self.emit_const(FtlcTy::I64, i32::MIN as i64);
                     let c_hi64 = self.emit_const(FtlcTy::I64, i32::MAX as i64);
-                    let c_one = self.emit_const(FtlcTy::I64, 1);
-                    let c_sh = self.emit_const(FtlcTy::I64, 32);
-                    let c_rnd = self.emit_const(FtlcTy::I64, 1i64 << 31);
+                    let c_sh = self.emit_const(FtlcTy::I64, 31);
+                    let c_rnd = self.emit_const(FtlcTy::I64, 1i64 << 30);
                     let mut out = Vec::with_capacity(lanes as usize);
                     for i in 0..lanes {
                         let a = self.emit_load(FtlcTy::I32, FtlcTy::I32, true, self.emit_ptr_add(ap, i * 4), 4);
@@ -2398,19 +2460,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         let c = self.emit_load(FtlcTy::I32, FtlcTy::I32, true, self.emit_ptr_add(cp, i * 4), 4);
                         let bw = self.coerce_int(b, FtlcTy::I32, FtlcTy::I64, true);
                         let cw = self.coerce_int(c, FtlcTy::I32, FtlcTy::I64, true);
-                        let doubled = self.emit_binop(BinOp::Shl, FtlcTy::I64, self.emit_binop(BinOp::Mul, FtlcTy::I64, bw, cw), c_one);
-                        let hiw = self.emit_binop(BinOp::Sar, FtlcTy::I64, self.emit_binop(BinOp::Add, FtlcTy::I64, doubled, c_rnd), c_sh);
-                        let hi_raw = self.coerce_int(hiw, FtlcTy::I64, FtlcTy::I32, true);
-                        let both_min = self.emit_binop(
-                            BinOp::And,
-                            FtlcTy::I32,
-                            self.emit_binop(BinOp::Eq, FtlcTy::I32, b, c_min),
-                            self.emit_binop(BinOp::Eq, FtlcTy::I32, c, c_min),
+                        let prod = self.emit_binop(BinOp::Mul, FtlcTy::I64, bw, cw);
+                        let signed_p = if is_sub {
+                            self.emit_unop(UnOp::Neg, FtlcTy::I64, prod)
+                        } else {
+                            prod
+                        };
+                        let delta = self.emit_binop(
+                            BinOp::Sar,
+                            FtlcTy::I64,
+                            self.emit_binop(BinOp::Add, FtlcTy::I64, signed_p, c_rnd),
+                            c_sh,
                         );
-                        let hi32 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I32 as u8, both_min, c_max, hi_raw) };
                         let aw = self.coerce_int(a, FtlcTy::I32, FtlcTy::I64, true);
-                        let hw = self.coerce_int(hi32, FtlcTy::I32, FtlcTy::I64, true);
-                        let res64 = self.emit_binop(if is_sub { BinOp::Sub } else { BinOp::Add }, FtlcTy::I64, aw, hw);
+                        let res64 = self.emit_binop(BinOp::Add, FtlcTy::I64, aw, delta);
                         let lt = self.emit_binop(BinOp::Slt, FtlcTy::I32, res64, c_lo64);
                         let r1 = unsafe { (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, lt, c_lo64, res64) };
                         let gt = self.emit_binop(BinOp::Sgt, FtlcTy::I32, r1, c_hi64);

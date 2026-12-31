@@ -55,8 +55,10 @@ if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
     EXTRA_FLAGS=()
     "$CXX_BIN" --version
     if [[ "$CXX_BIN" != "clang++" && "$CXX_BIN" != "/usr/bin/clang++" ]]; then
-        SDK_PATH="$(xcrun --show-sdk-path)"
-        EXTRA_FLAGS+=(-isysroot "$SDK_PATH" -nostdinc++ -isystem "$SDK_PATH/usr/include/c++/v1")
+        if "$CXX_BIN" --version 2>&1 | grep -qi clang; then
+            SDK_PATH="$(xcrun --show-sdk-path)"
+            EXTRA_FLAGS+=(-isysroot "$SDK_PATH" -nostdinc++ -isystem "$SDK_PATH/usr/include/c++/v1")
+        fi
     fi
     echo "==> Building $OUT_DIR/libftlc_backend.dylib (arm64 macOS) with $CXX_BIN (-O3 -shared)"
     "$CXX_BIN" -std=c++23 -O3 -shared -fPIC -fsigned-char \

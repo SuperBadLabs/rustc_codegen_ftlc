@@ -208,7 +208,7 @@ pub struct FtlcCfiRow {
 #[derive(Copy, Clone, Debug)]
 pub struct FtlcCfiSave {
     pub dwarf_reg: u8,
-    pub cfa_off: i16,
+    pub cfa_off: i32,
 }
 
 #[repr(C)]
@@ -432,6 +432,34 @@ unsafe impl Sync for FtlcApi {}
 
 static GLOBAL_API: OnceLock<FtlcApi> = OnceLock::new();
 
+#[cfg(unix)]
+fn sibling_lib_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+    extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+    unsafe {
+        let mut info = DlInfo {
+            dli_fname: std::ptr::null(),
+            dli_fbase: std::ptr::null_mut(),
+            dli_sname: std::ptr::null(),
+            dli_saddr: std::ptr::null_mut(),
+        };
+        if dladdr(sibling_lib_dir as *const c_void, &mut info) != 0 && !info.dli_fname.is_null() {
+            let s = CStr::from_ptr(info.dli_fname).to_str().ok()?;
+            return Path::new(s).parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
 fn find_backend_lib() -> PathBuf {
     let lib_name = if cfg!(target_os = "macos") {
         "libftlc_backend.dylib"
@@ -439,9 +467,15 @@ fn find_backend_lib() -> PathBuf {
         "libftlc_backend.so"
     };
     if let Ok(p) = std::env::var("FTLC_BACKEND_LIB") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return pb;
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(dir) = sibling_lib_dir() {
+        let sibling = dir.join(lib_name);
+        if sibling.exists() {
+            return sibling;
         }
     }
     let rel = format!("build/{lib_name}");
@@ -758,6 +792,29 @@ impl Module {
                 ptys.len(),
                 export_kind as c_int,
                 is_extern as c_int,
+            )
+        }
+    }
+
+    pub fn add_func_def_variadic(
+        &mut self,
+        name: &str,
+        ret_ty: Ty,
+        params: &[Ty],
+        export_kind: i32,
+        variadic: bool,
+    ) -> *mut FtlcFn {
+        let c_name = CString::new(name).unwrap();
+        let ptys: Vec<u8> = params.iter().map(|t| *t as u8).collect();
+        unsafe {
+            (self.api.mod_add_func)(
+                self.raw,
+                c_name.as_ptr(),
+                ret_ty as u8,
+                ptys.as_ptr(),
+                ptys.len(),
+                export_kind as c_int,
+                if variadic { -1 } else { 0 },
             )
         }
     }

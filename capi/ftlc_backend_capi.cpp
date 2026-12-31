@@ -238,11 +238,13 @@ void ftlc_mod_set_isa(FtlcMod* m, int enable_avx2, int enable_fma, int enable_po
 #endif
 }
 
-void ftlc_mod_set_a64_isa(FtlcMod* /*m*/, int enable_lse, int /*enable_crc*/, int /*enable_crypto*/, int /*is_macos*/) {
+void ftlc_mod_set_a64_isa(FtlcMod* m, int enable_lse, int /*enable_crc*/, int /*enable_crypto*/, int is_macos) {
 #if defined(FTL_ARCH_A64)
-    Ftl::a64_lse = enable_lse != 0;
+    m->mod.a64_lse = (is_macos != 0) || (enable_lse != 0);
 #else
+    (void)m;
     (void)enable_lse;
+    (void)is_macos;
 #endif
 }
 
@@ -353,10 +355,10 @@ FtlcFn* ftlc_mod_add_func(
     f->ret_ty = to_ty(ret_ty);
     f->params.reserve(n_params);
     for (size_t k = 0; k < n_params; ++k) f->params.push_back(to_ty(param_tys[k]));
-    f->user_body = !is_extern;
-    f->undefined = is_extern != 0;
-    f->is_variadic = is_extern == 2;
-    if (is_extern) {
+    f->user_body = is_extern <= 0;
+    f->undefined = is_extern > 0;
+    f->is_variadic = is_extern == 2 || is_extern == -1;
+    if (is_extern > 0) {
         const String& n = f->name;
         if (n == "memcpy" || n == "memmove" || n == "memset" || n == "memcmp" || n == "bcmp"
             || n == "strlen" || n == "strcmp" || n == "strncmp" || n == "fma" || n == "fmaf") {
@@ -368,8 +370,8 @@ FtlcFn* ftlc_mod_add_func(
             f->attrs |= FnAttr::NoReturn | FnAttr::Cold;
         }
     }
-    if (!exported && !is_extern) f->attrs |= FnAttr::Internal;
-    if (!is_extern && exported >= 2) m->func_export_kind[f] = uint8_t(exported);
+    if (!exported && is_extern <= 0) f->attrs |= FnAttr::Internal;
+    if (is_extern <= 0 && exported >= 2) m->func_export_kind[f] = uint8_t(exported);
     m->owned_funcs.push_back(f);
     if (!is_extern) m->mod.funcs.push_back(f);
     return reinterpret_cast<FtlcFn*>(f);
@@ -626,17 +628,64 @@ FtlcInst* ftlc_emit_binop(FtlcFn* f, FtlcBlock* b, uint8_t binop, uint8_t ty, Ft
         }
         return v;
     };
-    bool need_sext = (op == Op::Slt || op == Op::Sle || op == Op::Sgt || op == Op::Sge
-                      || op == Op::SDiv || op == Op::SRem || op == Op::Sar);
-    bool need_zext = (op == Op::Eq || op == Op::Ne
-                      || op == Op::Ult || op == Op::Ule || op == Op::Ugt || op == Op::Uge
-                      || op == Op::UDiv || op == Op::URem || op == Op::Shr || op == Op::Rotl);
-    if (need_sext) {
+    if (op == Op::Rotl && (l->ty == Ty::I8 || l->ty == Ty::I16)) {
+        int64_t bits = (l->ty == Ty::I8) ? 8 : 16;
+        Inst* lx = narrow_ext(l, false);
+        Inst* rx = narrow_ext(r, false);
+        Inst* mask_c = fn->new_inst(Op::Const, Ty::I32);
+        mask_c->imm = bits - 1;
+        capi_append(fn, blk, mask_c);
+        Inst* amt = fn->new_inst(Op::And, Ty::I32);
+        amt->ops.push_back(rx);
+        amt->ops.push_back(mask_c);
+        capi_append(fn, blk, amt);
+        Inst* bits_c = fn->new_inst(Op::Const, Ty::I32);
+        bits_c->imm = bits;
+        capi_append(fn, blk, bits_c);
+        Inst* diff = fn->new_inst(Op::Sub, Ty::I32);
+        diff->ops.push_back(bits_c);
+        diff->ops.push_back(amt);
+        capi_append(fn, blk, diff);
+        Inst* ramt = fn->new_inst(Op::And, Ty::I32);
+        ramt->ops.push_back(diff);
+        ramt->ops.push_back(mask_c);
+        capi_append(fn, blk, ramt);
+        Inst* hi = fn->new_inst(Op::Shl, Ty::I32);
+        hi->ops.push_back(lx);
+        hi->ops.push_back(amt);
+        capi_append(fn, blk, hi);
+        Inst* lo = fn->new_inst(Op::Shr, Ty::I32);
+        lo->ops.push_back(lx);
+        lo->ops.push_back(ramt);
+        capi_append(fn, blk, lo);
+        Inst* comb = fn->new_inst(Op::Or, Ty::I32);
+        comb->ops.push_back(hi);
+        comb->ops.push_back(lo);
+        capi_append(fn, blk, comb);
+        Inst* res = fn->new_inst(bits == 8 ? Op::ZExt8 : Op::ZExt16, to_ty(ty));
+        res->ops.push_back(comb);
+        capi_append(fn, blk, res);
+        return reinterpret_cast<FtlcInst*>(res);
+    }
+    if (op == Op::Sar) {
         l = narrow_ext(l, true);
-        r = narrow_ext(r, true);
-    } else if (need_zext) {
-        l = narrow_ext(l, false);
         r = narrow_ext(r, false);
+    } else if (op == Op::Shl || op == Op::Shr) {
+        if (op == Op::Shr) l = narrow_ext(l, false);
+        r = narrow_ext(r, false);
+    } else {
+        bool need_sext = (op == Op::Slt || op == Op::Sle || op == Op::Sgt || op == Op::Sge
+                          || op == Op::SDiv || op == Op::SRem);
+        bool need_zext = (op == Op::Eq || op == Op::Ne
+                          || op == Op::Ult || op == Op::Ule || op == Op::Ugt || op == Op::Uge
+                          || op == Op::UDiv || op == Op::URem || op == Op::Rotl);
+        if (need_sext) {
+            l = narrow_ext(l, true);
+            r = narrow_ext(r, true);
+        } else if (need_zext) {
+            l = narrow_ext(l, false);
+            r = narrow_ext(r, false);
+        }
     }
 #endif
     Inst* i = fn->new_inst(op, to_ty(ty));
@@ -665,7 +714,62 @@ FtlcInst* ftlc_emit_unop(FtlcFn* f, FtlcBlock* b, uint8_t unop, uint8_t ty, Ftlc
     }
 #if defined(FTL_ARCH_A64)
     if (src->ty == Ty::I8 || src->ty == Ty::I16) {
-        if (op == Op::SIToF || op == Op::UIToF || op == Op::Clz || op == Op::Ctz || op == Op::Popcnt || op == Op::Bswap) {
+        int64_t bits = (src->ty == Ty::I8) ? 8 : 16;
+        if (op == Op::Bswap) {
+            if (bits == 8) {
+                Inst* res = fn->new_inst(Op::ZExt8, dst_ty);
+                res->ops.push_back(src);
+                capi_append(fn, blk, res);
+                return reinterpret_cast<FtlcInst*>(res);
+            }
+            Inst* ext = fn->new_inst(Op::ZExt16, Ty::I32);
+            ext->ops.push_back(src);
+            capi_append(fn, blk, ext);
+            Inst* bs = fn->new_inst(Op::Bswap, Ty::I32);
+            bs->ops.push_back(ext);
+            capi_append(fn, blk, bs);
+            Inst* sh = fn->new_inst(Op::Const, Ty::I32);
+            sh->imm = 16;
+            capi_append(fn, blk, sh);
+            Inst* res = fn->new_inst(Op::Shr, dst_ty);
+            res->ops.push_back(bs);
+            res->ops.push_back(sh);
+            capi_append(fn, blk, res);
+            return reinterpret_cast<FtlcInst*>(res);
+        }
+        if (op == Op::Clz) {
+            Inst* ext = fn->new_inst(bits == 8 ? Op::ZExt8 : Op::ZExt16, Ty::I32);
+            ext->ops.push_back(src);
+            capi_append(fn, blk, ext);
+            Inst* cz = fn->new_inst(Op::Clz, Ty::I32);
+            cz->ops.push_back(ext);
+            capi_append(fn, blk, cz);
+            Inst* adj = fn->new_inst(Op::Const, Ty::I32);
+            adj->imm = 32 - bits;
+            capi_append(fn, blk, adj);
+            Inst* res = fn->new_inst(Op::Sub, dst_ty);
+            res->ops.push_back(cz);
+            res->ops.push_back(adj);
+            capi_append(fn, blk, res);
+            return reinterpret_cast<FtlcInst*>(res);
+        }
+        if (op == Op::Ctz) {
+            Inst* ext = fn->new_inst(bits == 8 ? Op::ZExt8 : Op::ZExt16, Ty::I32);
+            ext->ops.push_back(src);
+            capi_append(fn, blk, ext);
+            Inst* sent = fn->new_inst(Op::Const, Ty::I32);
+            sent->imm = (1LL << bits);
+            capi_append(fn, blk, sent);
+            Inst* orv = fn->new_inst(Op::Or, Ty::I32);
+            orv->ops.push_back(ext);
+            orv->ops.push_back(sent);
+            capi_append(fn, blk, orv);
+            Inst* res = fn->new_inst(Op::Ctz, dst_ty);
+            res->ops.push_back(orv);
+            capi_append(fn, blk, res);
+            return reinterpret_cast<FtlcInst*>(res);
+        }
+        if (op == Op::SIToF || op == Op::UIToF || op == Op::Popcnt) {
             bool is_signed = (op == Op::SIToF);
             Op eop = (src->ty == Ty::I8) ? (is_signed ? Op::SExt8 : Op::ZExt8)
                                          : (is_signed ? Op::SExt16 : Op::ZExt16);
@@ -707,8 +811,17 @@ FtlcInst* ftlc_emit_ovf(FtlcFn* f, FtlcBlock* b, uint8_t ovf_kind, FtlcInst* lhs
 FtlcInst* ftlc_emit_select(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* cond, FtlcInst* tval, FtlcInst* fval) {
     auto* fn = reinterpret_cast<IR::Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
+    auto* cv = reinterpret_cast<Inst*>(cond);
+#if defined(FTL_ARCH_A64)
+    if (cv->ty == Ty::I8 || cv->ty == Ty::I16) {
+        Inst* ext = fn->new_inst(cv->ty == Ty::I8 ? Op::ZExt8 : Op::ZExt16, Ty::I32);
+        ext->ops.push_back(cv);
+        capi_append(fn, blk, ext);
+        cv = ext;
+    }
+#endif
     Inst* i = fn->new_inst(Op::Select, to_ty(ty));
-    i->ops.push_back(reinterpret_cast<Inst*>(cond));
+    i->ops.push_back(cv);
     i->ops.push_back(reinterpret_cast<Inst*>(tval));
     i->ops.push_back(reinterpret_cast<Inst*>(fval));
     capi_append(fn, blk, i);
@@ -806,7 +919,7 @@ FtlcInst* ftlc_emit_call_ret_reg(FtlcFn* f, FtlcBlock* b, uint8_t ty, FtlcInst* 
     auto* ci = reinterpret_cast<Inst*>(call_inst);
     fn->has_call_hi = true;
     Inst* i = fn->new_inst(Op::CallHi, to_ty(ty));
-    i->imm = i64(reg_idx);
+    i->imm = (reg_idx == 0) ? -1 : i64(reg_idx);
     i->ops.push_back(ci);
     capi_append(fn, blk, i);
     return reinterpret_cast<FtlcInst*>(i);
@@ -945,8 +1058,17 @@ void ftlc_emit_br(FtlcFn* f, FtlcBlock* b, FtlcBlock* target) {
 void ftlc_emit_condbr(FtlcFn* f, FtlcBlock* b, FtlcInst* cond, FtlcBlock* then_b, FtlcBlock* else_b) {
     auto* fn = reinterpret_cast<IR::Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
+    auto* cv = reinterpret_cast<Inst*>(cond);
+#if defined(FTL_ARCH_A64)
+    if (cv->ty == Ty::I8 || cv->ty == Ty::I16) {
+        Inst* ext = fn->new_inst(cv->ty == Ty::I8 ? Op::ZExt8 : Op::ZExt16, Ty::I32);
+        ext->ops.push_back(cv);
+        capi_append(fn, blk, ext);
+        cv = ext;
+    }
+#endif
     Inst* i = fn->new_inst(Op::CondBr, Ty::None);
-    i->ops.push_back(reinterpret_cast<Inst*>(cond));
+    i->ops.push_back(cv);
     capi_append(fn, blk, i);
     blk->succs = {reinterpret_cast<Block*>(then_b), reinterpret_cast<Block*>(else_b)};
 }
@@ -957,8 +1079,17 @@ void ftlc_emit_switch(
 ) {
     auto* fn = reinterpret_cast<IR::Function*>(f);
     auto* blk = reinterpret_cast<Block*>(b);
+    auto* sv = reinterpret_cast<Inst*>(scrut);
+#if defined(FTL_ARCH_A64)
+    if (sv->ty == Ty::I8 || sv->ty == Ty::I16) {
+        Inst* ext = fn->new_inst(sv->ty == Ty::I8 ? Op::ZExt8 : Op::ZExt16, Ty::I32);
+        ext->ops.push_back(sv);
+        capi_append(fn, blk, ext);
+        sv = ext;
+    }
+#endif
     Inst* i = fn->new_inst(Op::Switch, Ty::None);
-    i->ops.push_back(reinterpret_cast<Inst*>(scrut));
+    i->ops.push_back(sv);
 
     BlockList succs;
     succs.push_back(reinterpret_cast<Block*>(default_b));

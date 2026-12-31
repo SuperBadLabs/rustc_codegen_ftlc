@@ -16,28 +16,75 @@ unsafe fn cstr_to_str<'a>(p: *const std::ffi::c_char) -> &'a str {
     }
 }
 
-fn split_macho_section(spec: &str, default_seg: &str) -> (Vec<u8>, Vec<u8>) {
-    if let Some((seg, rest)) = spec.split_once(',') {
-        let sect = rest.split(',').next().unwrap_or(rest).trim();
-        let seg = seg.trim();
-        let seg_bytes = seg.as_bytes();
-        let sect_bytes = sect.as_bytes();
-        (
-            seg_bytes[..seg_bytes.len().min(16)].to_vec(),
-            sect_bytes[..sect_bytes.len().min(16)].to_vec(),
-        )
-    } else {
-        let sect_bytes = spec.as_bytes();
-        (
-            default_seg.as_bytes().to_vec(),
-            sect_bytes[..sect_bytes.len().min(16)].to_vec(),
-        )
+fn parse_macho_section(spec: &str, default_seg: &str, default_kind: SectionKind) -> (Vec<u8>, Vec<u8>, Option<u32>) {
+    let mut parts = spec.split(',').map(str::trim);
+    let (seg, sect) = match (parts.next(), parts.next()) {
+        (Some(s1), Some(s2)) if !s2.is_empty() => (s1, s2),
+        (Some(s1), _) => (default_seg, s1),
+        _ => (default_seg, ""),
+    };
+    let mut parsed_flags: Option<u32> = None;
+    for tok in parts {
+        let bit = match tok {
+            "regular" => Some(0x0u32),
+            "zerofill" => Some(macho::S_ZEROFILL),
+            "cstring_literals" => Some(macho::S_CSTRING_LITERALS),
+            "4byte_literals" => Some(macho::S_4BYTE_LITERALS),
+            "8byte_literals" => Some(macho::S_8BYTE_LITERALS),
+            "16byte_literals" => Some(macho::S_16BYTE_LITERALS),
+            "mod_init_funcs" => Some(macho::S_MOD_INIT_FUNC_POINTERS),
+            "mod_term_funcs" => Some(macho::S_MOD_TERM_FUNC_POINTERS),
+            "coalesced" => Some(macho::S_COALESCED),
+            "interposing" => Some(macho::S_INTERPOSING),
+            "pure_instructions" => Some(macho::S_ATTR_PURE_INSTRUCTIONS),
+            "some_instructions" => Some(macho::S_ATTR_SOME_INSTRUCTIONS),
+            "no_dead_strip" => Some(macho::S_ATTR_NO_DEAD_STRIP),
+            "live_support" => Some(macho::S_ATTR_LIVE_SUPPORT),
+            "strip_static_syms" => Some(macho::S_ATTR_STRIP_STATIC_SYMS),
+            "debug" => Some(macho::S_ATTR_DEBUG),
+            "self_modifying_code" => Some(macho::S_ATTR_SELF_MODIFYING_CODE),
+            _ => None,
+        };
+        if let Some(b) = bit {
+            let base = parsed_flags.unwrap_or_else(|| match default_kind {
+                SectionKind::Text => macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+                SectionKind::UninitializedData => macho::S_ZEROFILL,
+                SectionKind::Tls => macho::S_THREAD_LOCAL_REGULAR,
+                SectionKind::UninitializedTls => macho::S_THREAD_LOCAL_ZEROFILL,
+                _ => 0,
+            });
+            parsed_flags = Some(base | b);
+        }
     }
+    let seg_bytes = seg.as_bytes();
+    let sect_bytes = sect.as_bytes();
+    (
+        seg_bytes[..seg_bytes.len().min(16)].to_vec(),
+        sect_bytes[..sect_bytes.len().min(16)].to_vec(),
+        parsed_flags,
+    )
 }
 
-fn mangle_sym(name: &str, _is_macho: bool) -> String {
-    // object 0.36 Mach-O writer automatically prepends '_' to symbol names!
-    name.to_string()
+fn parse_macosx_deployment_target() -> u32 {
+    if let Ok(val) = std::env::var("MACOSX_DEPLOYMENT_TARGET") {
+        let mut it = val.trim().split('.');
+        if let Some(maj) = it.next().and_then(|s| s.parse::<u32>().ok()) {
+            let min = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            return (maj << 16) | (min << 8);
+        }
+    }
+    (11 << 16) | (0 << 8)
+}
+
+fn mangle_sym(name: &str, is_macho: bool) -> String {
+    if !is_macho {
+        return name.to_string();
+    }
+    if let Some(raw) = name.strip_prefix('\x01') {
+        raw.to_string()
+    } else {
+        format!("_{name}")
+    }
 }
 
 fn parse_data_reloc_flags(format: ObjFormat) -> RelocationFlags {
@@ -70,11 +117,12 @@ pub fn write_object(
     let mut obj = Object::new(bin_fmt, arch, Endianness::Little);
 
     if is_macho {
+        obj.set_mangling(object::write::Mangling::None);
         obj.set_subsections_via_symbols();
         let mut bv = object::write::MachOBuildVersion::default();
         bv.platform = macho::PLATFORM_MACOS;
-        bv.minos = (11 << 16) | (0 << 8);
-        bv.sdk = (14 << 16) | (0 << 8);
+        bv.minos = parse_macosx_deployment_target();
+        bv.sdk = 0;
         obj.set_macho_build_version(bv);
     } else {
         // Mark non-executable stack (.note.GNU-stack, empty PROGBITS, flags=0) to silence ld warning
@@ -90,30 +138,16 @@ pub fn write_object(
     let relro_sec = obj.section_id(StandardSection::ReadOnlyDataWithRel);
     let data_sec = obj.section_id(StandardSection::Data);
     let bss_sec = obj.section_id(StandardSection::UninitializedData);
-    let (tdata_sec, tbss_sec) = if is_macho {
-        let td = obj.add_section(b"__DATA".to_vec(), b"__thread_data".to_vec(), SectionKind::Tls);
-        obj.section_mut(td).flags = SectionFlags::MachO {
-            flags: macho::S_THREAD_LOCAL_REGULAR,
-        };
-        let tb = obj.add_section(b"__DATA".to_vec(), b"__thread_bss".to_vec(), SectionKind::UninitializedTls);
-        obj.section_mut(tb).flags = SectionFlags::MachO {
-            flags: macho::S_THREAD_LOCAL_ZEROFILL,
-        };
-        (td, tb)
+    let mut macho_tdata_sec: Option<SectionId> = None;
+    let mut macho_tbss_sec: Option<SectionId> = None;
+    let mut macho_tvars_sec: Option<SectionId> = None;
+    let (elf_tdata_sec, elf_tbss_sec) = if is_macho {
+        (None, None)
     } else {
         (
-            obj.section_id(StandardSection::Tls),
-            obj.section_id(StandardSection::UninitializedTls),
+            Some(obj.section_id(StandardSection::Tls)),
+            Some(obj.section_id(StandardSection::UninitializedTls)),
         )
-    };
-    let macho_tvars_sec = if is_macho {
-        let tv = obj.add_section(b"__DATA".to_vec(), b"__thread_vars".to_vec(), SectionKind::Data);
-        obj.section_mut(tv).flags = SectionFlags::MachO {
-            flags: macho::S_THREAD_LOCAL_VARIABLES,
-        };
-        Some(tv)
-    } else {
-        None
     };
 
     // 1. Function symbols & sections
@@ -132,7 +166,7 @@ pub fn write_object(
     let mut span_table: Vec<(u64, u64, SectionId, u64)> = Vec::with_capacity(funcs.len());
     let mut defined_sym_by_name: HashMap<String, SymbolId> = HashMap::new();
     let mut placeholder_syms: Vec<Option<SymbolId>> = vec![None; funcs.len()];
-    let mut custom_secs: HashMap<(Vec<u8>, Vec<u8>, SectionKind), SectionId> = HashMap::new();
+    let mut custom_secs: HashMap<(Vec<u8>, Vec<u8>), SectionId> = HashMap::new();
     let mut retain_secs: HashMap<SectionId, SectionKind> = HashMap::new();
     let mut func_debug_infos: Vec<dwarf_eh::FuncSectionInfo<'_>> = Vec::with_capacity(funcs.len());
 
@@ -143,19 +177,32 @@ pub fn write_object(
          kind: SectionKind,
          is_used: bool|
          -> SectionId {
-            let (seg, sect) = if is_macho {
+            let (seg, sect, macho_flags) = if is_macho {
                 let default_seg = match kind {
                     SectionKind::Text | SectionKind::ReadOnlyData => "__TEXT",
                     _ => "__DATA",
                 };
-                split_macho_section(name, default_seg)
+                parse_macho_section(name, default_seg, kind)
             } else {
-                (vec![], name.as_bytes().to_vec())
+                (vec![], name.as_bytes().to_vec(), None)
             };
-            let key = (seg.clone(), sect.clone(), kind);
+            let key = (seg.clone(), sect.clone());
             let sec = *custom_secs.entry(key).or_insert_with(|| {
-                obj.add_section(seg, sect, kind)
+                let s = obj.add_section(seg, sect, kind);
+                if let Some(fl) = macho_flags {
+                    obj.section_mut(s).flags = SectionFlags::MachO { flags: fl };
+                } else if is_macho && kind == SectionKind::UninitializedData {
+                    obj.section_mut(s).flags = SectionFlags::MachO { flags: macho::S_ZEROFILL };
+                }
+                s
             });
+            if let Some(fl) = macho_flags {
+                let cur = match obj.section_mut(sec).flags {
+                    SectionFlags::MachO { flags } => flags,
+                    _ => 0,
+                };
+                obj.section_mut(sec).flags = SectionFlags::MachO { flags: cur | fl };
+            }
             if is_used {
                 retain.insert(sec, kind);
             }
@@ -166,7 +213,7 @@ pub fn write_object(
     for (i, f) in funcs.iter().enumerate() {
         let raw_name = unsafe { cstr_to_str(f.name) };
         let sym_name = if raw_name.is_empty() {
-            if is_macho { format!("Lfn_{i}") } else { format!(".Lfn_{i}") }
+            if is_macho { format!("l_fn_{i}") } else { format!(".Lfn_{i}") }
         } else {
             mangle_sym(raw_name, is_macho)
         };
@@ -209,10 +256,18 @@ pub fn write_object(
         let sec_off = if end > start {
             obj.append_section_data(sec, &code_slice[start..end], align)
         } else {
-            0
+            let trap: &[u8] = match format {
+                ObjFormat::ElfX86_64 => &[0x0F, 0x0B],
+                _ => &0xD420_0000u32.to_le_bytes(),
+            };
+            obj.append_section_data(sec, trap, align)
         };
         let entry_val = sec_off + f.entry_offset as u64;
-        let sym_size = f.size.saturating_sub(f.entry_offset as u64);
+        let sym_size = if end > start {
+            f.size.saturating_sub(f.entry_offset as u64)
+        } else {
+            match format { ObjFormat::ElfX86_64 => 2, _ => 4 }
+        };
         let sym = obj.add_symbol(Symbol {
             name: sym_name.as_bytes().to_vec(),
             value: entry_val,
@@ -247,7 +302,7 @@ pub fn write_object(
         }
         let raw_name = unsafe { cstr_to_str(f.name) };
         let sym_name = if raw_name.is_empty() {
-            if is_macho { format!("Lfn_{i}") } else { format!(".Lfn_{i}") }
+            if is_macho { format!("l_fn_{i}") } else { format!(".Lfn_{i}") }
         } else {
             mangle_sym(raw_name, is_macho)
         };
@@ -326,9 +381,13 @@ pub fn write_object(
     };
     let mut str_syms: Vec<SymbolId> = Vec::with_capacity(strings.len());
     for (i, s) in strings.iter().enumerate() {
-        let bytes = unsafe { std::slice::from_raw_parts(s.data, s.size as usize) };
+        let bytes = if s.data.is_null() || s.size == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(s.data, s.size as usize) }
+        };
         let off = obj.append_section_data(rodata_sec, bytes, 1);
-        let sname = if is_macho { format!("Lstr_{i}") } else { format!(".Lstr_{i}") };
+        let sname = if is_macho { format!("l_str_{i}") } else { format!(".Lstr_{i}") };
         let sym = obj.add_symbol(Symbol {
             name: sname.into_bytes(),
             value: off,
@@ -373,9 +432,9 @@ pub fn write_object(
             mangle_sym(raw_name, is_macho)
         } else if is_macho {
             if raw_name.is_empty() || raw_name == ".LC" {
-                format!("Lglob_{i}")
+                format!("l_glob_{i}")
             } else {
-                format!("Lglob_{i}_{raw_name}")
+                format!("l_glob_{i}_{raw_name}")
             }
         } else if raw_name.is_empty() || raw_name == ".LC" {
             format!(".Lglob_{i}")
@@ -387,9 +446,23 @@ pub fn write_object(
         if is_macho && g.is_tls != 0 {
             // macOS ARM64 Darwin TLV: init data in __thread_data/__thread_bss + 24-byte descriptor in __thread_vars
             let (init_sec, init_off) = if g.is_zero != 0 && g.n_relocs == 0 {
-                let off = obj.append_section_bss(tbss_sec, (g.size as u64).max(1), align);
-                (tbss_sec, off)
+                let tb = *macho_tbss_sec.get_or_insert_with(|| {
+                    let s = obj.add_section(b"__DATA".to_vec(), b"__thread_bss".to_vec(), SectionKind::UninitializedTls);
+                    obj.section_mut(s).flags = SectionFlags::MachO {
+                        flags: macho::S_THREAD_LOCAL_ZEROFILL,
+                    };
+                    s
+                });
+                let off = obj.append_section_bss(tb, (g.size as u64).max(1), align);
+                (tb, off)
             } else {
+                let td = *macho_tdata_sec.get_or_insert_with(|| {
+                    let s = obj.add_section(b"__DATA".to_vec(), b"__thread_data".to_vec(), SectionKind::Tls);
+                    obj.section_mut(s).flags = SectionFlags::MachO {
+                        flags: macho::S_THREAD_LOCAL_REGULAR,
+                    };
+                    s
+                });
                 let owned_zeros;
                 let bytes: &[u8] = if !g.data.is_null() && g.size > 0 {
                     unsafe { std::slice::from_raw_parts(g.data, g.size as usize) }
@@ -397,8 +470,8 @@ pub fn write_object(
                     owned_zeros = vec![0u8; (g.size as usize).max(1)];
                     &owned_zeros
                 };
-                let off = obj.append_section_data(tdata_sec, bytes, align);
-                (tdata_sec, off)
+                let off = obj.append_section_data(td, bytes, align);
+                (td, off)
             };
             let init_sym_name = format!("{sym_name}$tlv$init");
             let init_sym = obj.add_symbol(Symbol {
@@ -411,7 +484,21 @@ pub fn write_object(
                 section: SymbolSection::Section(init_sec),
                 flags: SymbolFlags::None,
             });
-            let tvars_sec = macho_tvars_sec.expect("macOS __thread_vars section must exist");
+            let tvars_sec = if g.is_used != 0 {
+                let s = get_or_add_custom_sec(&mut obj, &mut retain_secs, "__DATA,__used_tvars", SectionKind::Data, true);
+                obj.section_mut(s).flags = SectionFlags::MachO {
+                    flags: macho::S_THREAD_LOCAL_VARIABLES | macho::S_ATTR_NO_DEAD_STRIP,
+                };
+                s
+            } else {
+                *macho_tvars_sec.get_or_insert_with(|| {
+                    let s = obj.add_section(b"__DATA".to_vec(), b"__thread_vars".to_vec(), SectionKind::Data);
+                    obj.section_mut(s).flags = SectionFlags::MachO {
+                        flags: macho::S_THREAD_LOCAL_VARIABLES,
+                    };
+                    s
+                })
+            };
             let desc = [0u8; 24];
             let desc_off = obj.append_section_data(tvars_sec, &desc, 8);
             let bootstrap_sym = get_or_add_extern(&mut obj, &defined_sym_by_name, &mut extern_syms, "_tlv_bootstrap", SymbolKind::Text);
@@ -463,16 +550,20 @@ pub fn write_object(
             if g.is_zero != 0 && g.n_relocs == 0 {
                 let s = if !custom_sec_name.is_empty() {
                     get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::UninitializedTls, g.is_used != 0)
+                } else if g.is_used != 0 {
+                    get_or_add_custom_sec(&mut obj, &mut retain_secs, &format!(".tbss.used.{sym_name}"), SectionKind::UninitializedTls, true)
                 } else {
-                    tbss_sec
+                    elf_tbss_sec.expect("ELF .tbss must exist")
                 };
                 let off = obj.append_section_bss(s, (g.size as u64).max(1), align);
                 (s, off)
             } else {
                 let s = if !custom_sec_name.is_empty() {
                     get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::Tls, g.is_used != 0)
+                } else if g.is_used != 0 {
+                    get_or_add_custom_sec(&mut obj, &mut retain_secs, &format!(".tdata.used.{sym_name}"), SectionKind::Tls, true)
                 } else {
-                    tdata_sec
+                    elf_tdata_sec.expect("ELF .tdata must exist")
                 };
                 let owned_zeros;
                 let bytes: &[u8] = if !g.data.is_null() && g.size > 0 {
@@ -487,6 +578,13 @@ pub fn write_object(
         } else if g.is_zero != 0 && g.n_relocs == 0 {
             let s = if !custom_sec_name.is_empty() {
                 get_or_add_custom_sec(&mut obj, &mut retain_secs, custom_sec_name, SectionKind::UninitializedData, g.is_used != 0)
+            } else if g.is_used != 0 {
+                let sname = if is_macho {
+                    "__DATA,__used_bss".to_string()
+                } else {
+                    format!(".bss.used.{sym_name}")
+                };
+                get_or_add_custom_sec(&mut obj, &mut retain_secs, &sname, SectionKind::UninitializedData, true)
             } else {
                 bss_sec
             };
@@ -571,12 +669,12 @@ pub fn write_object(
             };
             let rel_off = base_off + gr.offset as u64;
             let rel_addend = if is_macho {
-                // On Mach-O ARM64_RELOC_UNSIGNED, addend is encoded inline in the 8-byte slot
+                // On Mach-O ARM64_RELOC_UNSIGNED, statics.rs passes gr.addend which already matches
+                // the inline bytes written to g.data — overwrite directly instead of doubling!
                 let sec_data = obj.section_mut(sec).data_mut();
                 let at = rel_off as usize;
                 if at + 8 <= sec_data.len() {
-                    let cur = i64::from_le_bytes(sec_data[at..at + 8].try_into().unwrap());
-                    sec_data[at..at + 8].copy_from_slice(&cur.wrapping_add(gr.addend).to_le_bytes());
+                    sec_data[at..at + 8].copy_from_slice(&gr.addend.to_le_bytes());
                 }
                 0
             } else {
@@ -601,6 +699,7 @@ pub fn write_object(
     } else {
         unsafe { std::slice::from_raw_parts(res.relocs, res.n_relocs) }
     };
+    let mut macho_text_relocs: HashMap<SectionId, Vec<Relocation>> = HashMap::new();
     for cr in relocs {
         let target_sym = match cr.target_kind {
             TARGET_FUNC => func_syms[cr.target_index as usize],
@@ -639,15 +738,21 @@ pub fn write_object(
                 (RelocationFlags::Elf { r_type: rt }, add)
             }
             ObjFormat::ElfAArch64 => {
+                let word = if (cr_off as usize) + 4 <= code_slice.len() {
+                    u32::from_le_bytes(code_slice[cr_off as usize..cr_off as usize + 4].try_into().unwrap())
+                } else {
+                    0
+                };
                 let rt = match cr.kind {
-                    RELOC_A64_CALL26 => elf::R_AARCH64_CALL26,
+                    RELOC_A64_CALL26 => {
+                        if (word & 0xFC00_0000) == 0x1400_0000 {
+                            elf::R_AARCH64_JUMP26
+                        } else {
+                            elf::R_AARCH64_CALL26
+                        }
+                    }
                     RELOC_A64_ADR_PAGE21 => elf::R_AARCH64_ADR_PREL_PG_HI21,
                     RELOC_A64_ADD_LO12 => {
-                        let word = if (cr_off as usize) + 4 <= code_slice.len() {
-                            u32::from_le_bytes(code_slice[cr_off as usize..cr_off as usize + 4].try_into().unwrap())
-                        } else {
-                            0
-                        };
                         if (word & 0x3B00_0000) == 0x3900_0000 {
                             let scale = if (word & 0x0480_0000) == 0x0480_0000 && (word >> 30) == 0 {
                                 4
@@ -677,6 +782,27 @@ pub fn write_object(
                 (RelocationFlags::Elf { r_type: rt }, cr.addend)
             }
             ObjFormat::MachOAArch64 => {
+                if cr.addend != 0 {
+                    match cr.kind {
+                        RELOC_A64_GOT_PAGE21
+                        | RELOC_A64_GOT_LO12
+                        | RELOC_A64_TLVP_PAGE21
+                        | RELOC_A64_TLVP_LO12 => {
+                            return Err(format!(
+                                "Mach-O GOT/TLVP relocation does not support non-zero addend {}",
+                                cr.addend
+                            ));
+                        }
+                        _ => {
+                            if !(-(1i64 << 23)..(1i64 << 23)).contains(&cr.addend) {
+                                return Err(format!(
+                                    "Mach-O ARM64_RELOC_ADDEND out of signed 24-bit range: {}",
+                                    cr.addend
+                                ));
+                            }
+                        }
+                    }
+                }
                 let (rt, pcrel, len) = match cr.kind {
                     RELOC_A64_CALL26 => (macho::ARM64_RELOC_BRANCH26, true, 2),
                     RELOC_A64_ADR_PAGE21 => (macho::ARM64_RELOC_PAGE21, true, 2),
@@ -697,16 +823,28 @@ pub fn write_object(
                 )
             }
         };
-        obj.add_relocation(
-            fn_sec,
-            Relocation {
-                offset: rel_offset,
-                symbol: target_sym,
-                addend,
-                flags,
-            },
-        )
-        .map_err(|e| format!("add text reloc failed: {e}"))?;
+        let rel = Relocation {
+            offset: rel_offset,
+            symbol: target_sym,
+            addend,
+            flags,
+        };
+        if is_macho {
+            macho_text_relocs.entry(fn_sec).or_default().push(rel);
+        } else {
+            obj.add_relocation(fn_sec, rel)
+                .map_err(|e| format!("add text reloc failed: {e}"))?;
+        }
+    }
+    if is_macho {
+        for (sec_id, mut list) in macho_text_relocs {
+            // Sort descending by offset so object::write::macho's need_reverse() stays false
+            list.sort_by(|a, b| b.offset.cmp(&a.offset));
+            for rel in list {
+                obj.add_relocation(sec_id, rel)
+                    .map_err(|e| format!("add text reloc failed: {e}"))?;
+            }
+        }
     }
 
     // 7. Emit DWARF v4 debug sections
@@ -727,6 +865,9 @@ pub fn write_object(
                 SectionFlags::MachO { flags } => flags,
                 _ => match kind {
                     SectionKind::Text => macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+                    SectionKind::UninitializedData => macho::S_ZEROFILL,
+                    SectionKind::Tls => macho::S_THREAD_LOCAL_REGULAR,
+                    SectionKind::UninitializedTls => macho::S_THREAD_LOCAL_ZEROFILL,
                     _ => 0,
                 },
             };

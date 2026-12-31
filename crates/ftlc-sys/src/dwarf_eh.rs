@@ -675,7 +675,7 @@ pub fn emit_eh_sections(
                 if let Some(lsda_sec) = macho_lsda_sec {
                     let loff = obj.append_section_data(lsda_sec, &lsda_bytes, 4);
                     let lsym = obj.add_symbol(Symbol {
-                        name: format!("L_GCC_except_{fde_idx}").into_bytes(),
+                        name: format!("l_GCC_except_{fde_idx}").into_bytes(),
                         value: loff,
                         size: lsda_bytes.len() as u64,
                         kind: SymbolKind::Data,
@@ -713,7 +713,7 @@ pub fn emit_eh_sections(
             eh.extend_from_slice(&0u64.to_le_bytes());
             eh.extend_from_slice(&u64::from(fn_len).to_le_bytes());
             let fsym = obj.add_symbol(Symbol {
-                name: format!("L_eh_pc_{fde_idx}").into_bytes(),
+                name: format!("l_eh_pc_{fde_idx}").into_bytes(),
                 value: pc_begin_off, // patched with eh_base below
                 size: 0,
                 kind: SymbolKind::Data,
@@ -737,7 +737,7 @@ pub fn emit_eh_sections(
                 let lsda_rel_off = eh.len() as u64;
                 eh.extend_from_slice(&0u64.to_le_bytes());
                 let lfsym = obj.add_symbol(Symbol {
-                    name: format!("L_eh_lsda_{fde_idx}").into_bytes(),
+                    name: format!("l_eh_lsda_{fde_idx}").into_bytes(),
                     value: lsda_rel_off,
                     size: 0,
                     kind: SymbolKind::Data,
@@ -914,8 +914,9 @@ pub fn emit_eh_sections(
                 let mut rec = [0u8; 32];
                 // +0x08: u32 length
                 rec[8..12].copy_from_slice(&fn_len.to_le_bytes());
-                // +0x0c: u32 encoding = UNWIND_ARM64_MODE_DWARF (0x03000000) | (fde_off & 0x00ffffff)
-                let enc: u32 = 0x0300_0000u32 | (fde_off & 0x00ff_ffffu32);
+                // +0x0c: u32 encoding = UNWIND_ARM64_MODE_DWARF (0x03000000; offset 0 in .o)
+                let _ = fde_off;
+                let enc: u32 = 0x0300_0000u32;
                 rec[12..16].copy_from_slice(&enc.to_le_bytes());
                 let off = obj.append_section_data(cu_sec, &rec, 8);
                 obj.add_relocation(
@@ -1016,25 +1017,33 @@ fn build_lsda(sites: &[FtlcEhSite], entry_off: u32, fn_end: u32) -> Vec<u8> {
         out.push(0x9b); // ttype_enc = indirect | pcrel | sdata4 (matches rustc/LLVM)
         let action_tbl: [u8; 2] = [0x01, 0x00]; // type_filter=+1, next_offset=0
         let cs_enc_and_len = 1 + uleb128_len(cs.len() as u64) + cs.len();
-        let mut ttype_off = cs_enc_and_len + action_tbl.len() + 4;
-        loop {
-            let hdr_len = 2 + uleb128_len(ttype_off as u64);
-            let before_ttype = hdr_len + cs_enc_and_len + action_tbl.len();
-            let pad = (4 - (before_ttype % 4)) % 4;
-            let new_off = cs_enc_and_len + action_tbl.len() + pad + 4;
-            if new_off == ttype_off {
-                write_uleb128(&mut out, ttype_off as u64);
-                out.push(0x01); // call_site_enc = DW_EH_PE_uleb128
-                write_uleb128(&mut out, cs.len() as u64);
-                out.extend_from_slice(&cs);
-                out.extend_from_slice(&action_tbl);
-                out.resize(out.len() + pad, 0);
-                // TType[1] = NULL (0x00000000) => catch-all (zero relocations!)
-                out.extend_from_slice(&0u32.to_le_bytes());
-                break;
-            }
-            ttype_off = new_off;
-        }
+        let min_off = cs_enc_and_len + action_tbl.len() + 4;
+        // Solve for uleb128 byte length l in 1..=5 directly to avoid the 2-cycle oscillation
+        // around cs_enc_and_len + action_tbl.len() in {16377, 16378, 16379}.
+        let (ttype_off, pad) = (1..=5usize)
+            .find_map(|l| {
+                let before = 2 + l + cs_enc_and_len + action_tbl.len();
+                let mut pad = (4 - (before % 4)) % 4;
+                let mut cand = min_off + pad;
+                while uleb128_len(cand as u64) < l {
+                    pad += 4;
+                    cand = min_off + pad;
+                }
+                if uleb128_len(cand as u64) == l {
+                    Some((cand, pad))
+                } else {
+                    None
+                }
+            })
+            .expect("LSDA ttype_off uleb128 fits in 5 bytes");
+        write_uleb128(&mut out, ttype_off as u64);
+        out.push(0x01); // call_site_enc = DW_EH_PE_uleb128
+        write_uleb128(&mut out, cs.len() as u64);
+        out.extend_from_slice(&cs);
+        out.extend_from_slice(&action_tbl);
+        out.resize(out.len() + pad, 0);
+        // TType[1] = NULL (0x00000000) => catch-all (zero relocations!)
+        out.extend_from_slice(&0u32.to_le_bytes());
     } else {
         out.push(0xff); // ttype_enc = DW_EH_PE_omit
         out.push(0x01); // call_site_enc = DW_EH_PE_uleb128

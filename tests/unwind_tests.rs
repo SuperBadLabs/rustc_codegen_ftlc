@@ -209,6 +209,33 @@ fn test_thread_spawn_panic() {
     println!("PASS: test_thread_spawn_panic");
 }
 
+#[inline(never)]
+fn large_frame_unwind(do_panic: bool) -> u8 {
+    let _g = Tracked("large_frame");
+    let mut buf = [0u8; 40_000];
+    buf[0] = 0x5A;
+    buf[39_999] = 0xA5;
+    let b = std::hint::black_box(&buf);
+    let _ = leaf_panic(do_panic, "unwind-large-frame");
+    b[0] ^ b[39_999]
+}
+
+fn test_large_frame_unwind() {
+    take_log();
+    let res = catch_unwind(|| large_frame_unwind(true));
+    let err = res.expect_err("expected unwind from >32 KiB frame");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert_eq!(msg, "unwind-large-frame");
+    assert_eq!(take_log(), vec!["leaf", "large_frame"]);
+    assert_eq!(large_frame_unwind(false), 0xFF);
+    assert_eq!(take_log(), vec!["leaf", "large_frame"]);
+    println!("PASS: test_large_frame_unwind");
+}
+
 fn test_abort_subprocesses() {
     let exe = std::env::current_exe().unwrap();
 
@@ -247,6 +274,7 @@ fn main() {
     test_assert_panics_unwind_and_drop();
     test_nested_catch_and_resume_unwind();
     test_thread_spawn_panic();
+    test_large_frame_unwind();
     test_abort_subprocesses();
     println!("ALL UNWIND TESTS PASSED");
 }

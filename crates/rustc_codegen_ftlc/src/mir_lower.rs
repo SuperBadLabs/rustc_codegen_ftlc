@@ -281,9 +281,14 @@ impl<'tcx> CodegenCx<'tcx> {
         }
         let sym = self.tcx.symbol_name(instance).name.to_string();
         let lowered = self.fn_abi_of_instance(instance);
+        let inst_ty = instance.ty(self.tcx, self.typing_env());
+        let is_variadic = match inst_ty.kind() {
+            ty::FnDef(..) | ty::FnPtr(..) => inst_ty.fn_sig(self.tcx).c_variadic(),
+            _ => false,
+        };
         let f = self
             .ftlc
-            .add_func_ex(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, export_kind, false);
+            .add_func_def_variadic(&sym, lowered.ret_ftlc_ty, &lowered.ftlc_params, export_kind, is_variadic);
         if lowered.has_sret && lowered.sret_size > 0 {
             self.ftlc.func_set_sret_size(f, lowered.sret_size);
         }
@@ -1390,18 +1395,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
         {
             let sz = layout.size.bytes();
-            let first = sz.min(8);
-            if abi::is_float_ty(ta) {
+            let off_b = ty_byte_size(ta) as u64;
+            let first = sz.min(off_b);
+            if abi::is_hfa_or_hva_ty(ta) {
                 self.emit_store(ta, ptr, a, align);
             } else {
                 self.store_int_bytes(ptr, a, ta, first, align);
             }
-            if sz > 8 {
-                let ptr_b = self.emit_ptr_add(ptr, 8);
-                if abi::is_float_ty(tb) {
-                    self.emit_store(tb, ptr_b, b, align.min(8));
+            if sz > off_b {
+                let ptr_b = self.emit_ptr_add(ptr, off_b as i64);
+                let align_b = align.min(ty_byte_size(tb)).max(1);
+                if abi::is_hfa_or_hva_ty(tb) {
+                    self.emit_store(tb, ptr_b, b, align_b);
                 } else {
-                    self.store_int_bytes(ptr_b, b, tb, sz - 8, align.min(8));
+                    self.store_int_bytes(ptr_b, b, tb, sz - off_b, align_b);
                 }
             }
         }
@@ -1445,23 +1452,38 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
         }
         let sz = layout.size.bytes();
-        let a = if abi::is_float_ty(want_ta) {
+        let off_b = ty_byte_size(want_ta) as u64;
+        let a = if abi::is_hfa_or_hva_ty(want_ta) {
             self.emit_load(want_ta, want_ta, false, ptr, align)
         } else {
-            let (v, vt) = self.load_int_bytes(ptr, sz.min(8), align);
+            let (v, vt) = self.load_int_bytes(ptr, sz.min(off_b), align);
             self.coerce_int(v, vt, want_ta, false)
         };
-        let pb = self.emit_ptr_add(ptr, 8);
-        let b = if sz <= 8 {
+        let pb = self.emit_ptr_add(ptr, off_b as i64);
+        let b = if sz <= off_b {
             if abi::is_float_ty(want_tb) {
                 self.emit_fconst(want_tb, 0.0)
+            } else if want_tb == FtlcTy::V128 {
+                let z = self.emit_const(FtlcTy::I64, 0);
+                unsafe {
+                    (self.api.emit_vsplat)(
+                        self.ftlc_fn,
+                        self.cur_bb,
+                        FtlcTy::V128 as u8,
+                        FtlcTy::I64 as u8,
+                        0,
+                        z,
+                    )
+                }
             } else {
                 self.emit_const(want_tb, 0)
             }
-        } else if abi::is_float_ty(want_tb) {
-            self.emit_load(want_tb, want_tb, false, pb, align.min(8))
+        } else if abi::is_hfa_or_hva_ty(want_tb) {
+            let align_b = align.min(ty_byte_size(want_tb)).max(1);
+            self.emit_load(want_tb, want_tb, false, pb, align_b)
         } else {
-            let (v, vt) = self.load_int_bytes(pb, sz - 8, align.min(8));
+            let align_b = align.min(ty_byte_size(want_tb)).max(1);
+            let (v, vt) = self.load_int_bytes(pb, sz - off_b, align_b);
             self.coerce_int(v, vt, want_tb, false)
         };
         (a, b)
@@ -3849,7 +3871,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         } else {
                             panic!("unsupported div InlineAsm operands: `{trimmed}`");
                         }
-                    } else if self.cx.is_aarch64 && (trimmed.starts_with("fsqrt ") || trimmed == "fsqrt") {
+                    } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
+                        && (trimmed.starts_with("fsqrt ") || trimmed == "fsqrt")
+                    {
                         let mut in_val: Option<(*mut FtlcInst, FtlcTy)> = None;
                         let mut out_pl: Option<Place<'tcx>> = None;
                         for op in operands.iter() {
@@ -3870,44 +3896,68 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             }
                         }
                         let (iv, it) = in_val.expect("fsqrt asm without input operand");
+                        assert!(matches!(it, FtlcTy::F32 | FtlcTy::F64), "fsqrt asm requires F32/F64, got {it:?}");
                         let res = self.emit_unop(UnOp::FSqrt, it, iv);
                         if let Some(dp) = out_pl {
                             let d = self.lower_place(dp);
                             self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, it));
                         }
-                    } else if self.cx.is_aarch64 && (trimmed.starts_with("fmadd ") || trimmed == "fmadd") {
-                        let mut vals: Vec<(*mut FtlcInst, FtlcTy)> = Vec::new();
-                        let mut out_pl: Option<Place<'tcx>> = None;
+                    } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
+                        && (trimmed.starts_with("fmadd ") || trimmed == "fmadd")
+                    {
+                        // Resolve template placeholders `{d}, {n}, {m}, {a}` in order
+                        let placeholders: Vec<usize> = template
+                            .iter()
+                            .filter_map(|p| match p {
+                                rustc_ast::InlineAsmTemplatePiece::Placeholder { operand_idx, .. } => Some(*operand_idx),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut op_vals: Vec<Option<(*mut FtlcInst, FtlcTy)>> = Vec::with_capacity(operands.len());
+                        let mut out_pls: Vec<Option<Place<'tcx>>> = Vec::with_capacity(operands.len());
                         for op in operands.iter() {
                             match op {
-                                mir::InlineAsmOperand::Out { place: Some(dp), .. } => {
-                                    out_pl = Some(*dp);
+                                mir::InlineAsmOperand::Out { place, .. } => {
+                                    op_vals.push(None);
+                                    out_pls.push(*place);
                                 }
                                 mir::InlineAsmOperand::In { value, .. } => {
                                     let (v, l) = self.lower_operand(value);
-                                    vals.push(self.val_as_scalar(v, l));
+                                    op_vals.push(Some(self.val_as_scalar(v, l)));
+                                    out_pls.push(None);
                                 }
-                                mir::InlineAsmOperand::InOut { in_value, out_place: Some(dp), .. } => {
+                                mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
                                     let (v, l) = self.lower_operand(in_value);
-                                    vals.push(self.val_as_scalar(v, l));
-                                    out_pl = Some(*dp);
+                                    op_vals.push(Some(self.val_as_scalar(v, l)));
+                                    out_pls.push(*out_place);
                                 }
-                                _ => {}
+                                _ => {
+                                    op_vals.push(None);
+                                    out_pls.push(None);
+                                }
                             }
                         }
-                        let (xv, ft) = vals[0];
-                        let yv = vals[1].0;
-                        let zv = vals[2].0;
+                        assert!(placeholders.len() >= 4, "fmadd asm expects 4 operands: `{trimmed}`");
+                        let (xv, ft) = op_vals[placeholders[1]].expect("fmadd n operand missing");
+                        let yv = op_vals[placeholders[2]].expect("fmadd m operand missing").0;
+                        let zv = op_vals[placeholders[3]].expect("fmadd a operand missing").0;
+                        assert!(matches!(ft, FtlcTy::F32 | FtlcTy::F64), "fmadd asm requires F32/F64, got {ft:?}");
                         let cname = if ft == FtlcTy::F64 { "fma" } else { "fmaf" };
                         let f = self.cx.get_or_declare_extern_c(cname, ft, &[ft, ft, ft]);
                         let res = unsafe {
                             (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, ft as u8, [xv, yv, zv].as_ptr(), 3)
                         };
-                        if let Some(dp) = out_pl {
+                        if let Some(dp) = out_pls[placeholders[0]] {
                             let d = self.lower_place(dp);
                             self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, ft));
                         }
-                    } else if self.cx.is_aarch64 && (trimmed.starts_with("frintn ") || trimmed == "frintn") {
+                    } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
+                        && (trimmed.starts_with("frintn ") || trimmed == "frintn")
+                    {
                         let mut in_val: Option<(*mut FtlcInst, FtlcTy)> = None;
                         let mut out_pl: Option<Place<'tcx>> = None;
                         for op in operands.iter() {
@@ -3928,6 +3978,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             }
                         }
                         let (iv, ft) = in_val.expect("frintn asm without input operand");
+                        assert!(matches!(ft, FtlcTy::F32 | FtlcTy::F64), "frintn asm requires F32/F64, got {ft:?}");
                         let cname = if ft == FtlcTy::F64 { "rint" } else { "rintf" };
                         let f = self.cx.get_or_declare_extern_c(cname, ft, &[ft]);
                         let res = unsafe { (self.api.emit_call)(self.ftlc_fn, self.cur_bb, f, ft as u8, [iv].as_ptr(), 1) };
@@ -3936,6 +3987,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(res, ft));
                         }
                     } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
                         && (trimmed.starts_with("cmeq ") || trimmed.starts_with("and "))
                         && trimmed.contains(".16b")
                     {
@@ -3951,9 +4004,23 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                     let (vv, _) = self.val_as_vec(v, l);
                                     ins.push(vv);
                                 }
+                                mir::InlineAsmOperand::InOut { in_value, out_place: Some(dp), .. } => {
+                                    let (v, l) = self.lower_operand(in_value);
+                                    let (vv, _) = self.val_as_vec(v, l);
+                                    ins.push(vv);
+                                    out_pl = Some(*dp);
+                                }
                                 _ => {}
                             }
                         }
+                        if trimmed.starts_with("cmeq ") && ins.len() == 1 && trimmed.contains("#0") {
+                            let z = self.emit_const(FtlcTy::I8, 0);
+                            let zv = unsafe {
+                                (self.api.emit_vsplat)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, 0, z)
+                            };
+                            ins.push(zv);
+                        }
+                        assert!(ins.len() >= 2, "cmeq/and .16b asm requires 2 inputs: `{trimmed}`");
                         let bop = if trimmed.starts_with("cmeq ") { BinOp::Eq } else { BinOp::And };
                         let res = unsafe {
                             (self.api.emit_vbinop)(
@@ -3971,12 +4038,15 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             self.emit_store(FtlcTy::V128, d.ptr, res, d.layout.align.bytes().max(1) as u32);
                         }
                     } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
                         && trimmed.starts_with("shrn ")
                         && trimmed.contains(".8b")
                         && trimmed.contains(".8h")
                     {
                         let mut in_ptr: Option<*mut FtlcInst> = None;
                         let mut out_pl: Option<Place<'tcx>> = None;
+                        let mut const_shift: Option<i64> = None;
                         for op in operands.iter() {
                             match op {
                                 mir::InlineAsmOperand::Out { place: Some(dp), .. } => {
@@ -3986,14 +4056,33 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                     let (v, l) = self.lower_operand(value);
                                     in_ptr = Some(self.val_as_ptr(v, l));
                                 }
+                                mir::InlineAsmOperand::InOut { in_value, out_place: Some(dp), .. } => {
+                                    let (v, l) = self.lower_operand(in_value);
+                                    in_ptr = Some(self.val_as_ptr(v, l));
+                                    out_pl = Some(*dp);
+                                }
+                                mir::InlineAsmOperand::Const { value } => {
+                                    let c = self.monomorphize(value.const_);
+                                    if let Some(bits) = c.try_eval_bits(self.cx.tcx, self.cx.typing_env()) {
+                                        const_shift = Some(bits as i64);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
-                        let shift = trimmed
-                            .split('#')
-                            .nth(1)
-                            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                            .and_then(|s| s.parse::<i64>().ok())
+                        let shift = const_shift
+                            .or_else(|| {
+                                trimmed.split('#').nth(1).and_then(|s| {
+                                    let t = s.trim_start();
+                                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                                        let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                                        i64::from_str_radix(&digits, 16).ok()
+                                    } else {
+                                        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+                                        digits.parse::<i64>().ok()
+                                    }
+                                })
+                            })
                             .unwrap_or(4);
                         if let (Some(ap), Some(dp)) = (in_ptr, out_pl) {
                             let d = self.lower_place(dp);
@@ -4008,8 +4097,17 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             for (i, v) in out.into_iter().enumerate() {
                                 self.emit_store(FtlcTy::I8, self.emit_ptr_add(d.ptr, i as i64), v, 1);
                             }
+                            if d.layout.size.bytes() == 16 {
+                                let z64 = self.emit_const(FtlcTy::I64, 0);
+                                self.emit_store(FtlcTy::I64, self.emit_ptr_add(d.ptr, 8), z64, d.layout.align.bytes().min(8).max(1) as u32);
+                            }
                         }
-                    } else if self.cx.is_aarch64 && trimmed.starts_with("mrs ") && trimmed.contains("dit") {
+                    } else if self.cx.is_aarch64
+                        && !trimmed.contains('\n')
+                        && !trimmed.contains(';')
+                        && trimmed.starts_with("mrs ")
+                        && trimmed.contains("dit")
+                    {
                         for op in operands.iter() {
                             if let mir::InlineAsmOperand::Out { place: Some(dp), .. } = op {
                                 let d = self.lower_place(*dp);
@@ -4649,12 +4747,18 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                             let p = self.val_as_ptr(av, al);
                             self.emit_load(*t, *t, false, p, al.align.bytes().max(1) as u32)
                         }
-                        Val::ByRef(p) if abi::is_float_ty(*t) => {
+                        Val::ByRef(p) if abi::is_hfa_or_hva_ty(*t) => {
                             self.emit_load(*t, *t, false, p, al.align.bytes().max(1) as u32)
                         }
                         _ => {
                             let (vi, vt) = self.val_as_scalar(av, al);
-                            self.coerce_abi_scalar(vi, vt, *t)
+                            let mut vc = self.coerce_abi_scalar(vi, vt, *t);
+                            if let Some(pa) = abi.param_attrs.get(call_args.len()) {
+                                if pa.sext_narrow && matches!(*t, FtlcTy::I8 | FtlcTy::I16) {
+                                    vc = self.emit_unop(UnOp::SExt, *t, vc);
+                                }
+                            }
+                            vc
                         }
                     };
                     call_args.push(v);
