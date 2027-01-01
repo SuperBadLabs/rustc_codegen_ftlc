@@ -31,7 +31,7 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::mono::{CodegenUnit, MonoItem};
 use rustc_middle::ty::{Instance, TyCtxt, Unnormalized};
-use rustc_session::config::{DebugInfo, EntryFnType, OptLevel};
+use rustc_session::config::{DebugInfo, EntryFnType, OptLevel, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
 use rustc_span::{Symbol, DUMMY_SP};
@@ -437,6 +437,7 @@ impl CodegenBackend for FtlcCodegenBackend {
         _sess: &Session,
         _incr_comp_session: Option<&mut IncrCompSession>,
         _crate_info: &CrateInfo,
+        _output_filenames: &OutputFilenames,
     ) -> CompiledModules {
         let ongoing = ongoing_codegen
             .downcast::<OngoingFtlcCodegen>()

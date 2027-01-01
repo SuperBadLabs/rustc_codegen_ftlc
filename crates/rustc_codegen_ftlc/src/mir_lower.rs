@@ -192,7 +192,7 @@ impl<'tcx> CodegenCx<'tcx> {
     }
 
     pub fn typing_env(&self) -> TypingEnv<'tcx> {
-        TypingEnv::fully_monomorphized()
+        TypingEnv::fully_monomorphized_no_rigid_aliases()
     }
 
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
@@ -6210,7 +6210,7 @@ impl<'tcx> HasTyCtxt<'tcx> for CodegenCx<'tcx> {
 
 impl<'tcx> HasTypingEnv<'tcx> for CodegenCx<'tcx> {
     fn typing_env(&self) -> TypingEnv<'tcx> {
-        TypingEnv::fully_monomorphized()
+        TypingEnv::fully_monomorphized_no_rigid_aliases()
     }
 }
 
