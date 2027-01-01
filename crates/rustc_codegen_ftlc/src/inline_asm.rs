@@ -1097,7 +1097,12 @@ pub(crate) fn assemble_asm_thunks(
     }
     let is_macos = matches!(sess.target.os, rustc_target::spec::Os::MacOs);
     let is_aarch64 = matches!(sess.target.arch, Arch::AArch64);
-    let mut source = String::from(".text\n");
+    let mut source = String::new();
+    if is_aarch64 && !is_macos {
+        // Allow runtime-feature-gated ARMv8.x instructions (e.g., dit, sb, crypto) in GNU as.
+        source.push_str(".arch armv8.5-a+crypto\n");
+    }
+    source.push_str(".text\n");
     for t in thunks {
         source.push_str(t);
         source.push('\n');
