@@ -3976,6 +3976,41 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 self.emit_store(FtlcTy::V128, dst.ptr, res, dst.layout.align.bytes().max(1) as u32);
                 true
             }
+            "llvm.x86.aesni.aesenc.256" | "llvm.x86.aesni.aesenclast.256"
+            | "llvm.x86.aesni.aesdec.256" | "llvm.x86.aesni.aesdeclast.256"
+            | "llvm.x86.aesni.aesenc.512" | "llvm.x86.aesni.aesenclast.512"
+            | "llvm.x86.aesni.aesdec.512" | "llvm.x86.aesni.aesdeclast.512" => {
+                let op = if sym.contains(".aesenclast.") {
+                    0xDDi64
+                } else if sym.contains(".aesenc.") {
+                    0xDCi64
+                } else if sym.contains(".aesdeclast.") {
+                    0xDFi64
+                } else {
+                    0xDEi64
+                };
+                let lanes = if sym.ends_with(".512") { 4usize } else { 2usize };
+                let (av, al) = self.lower_operand(&args[0].node);
+                let (kv, kl) = self.lower_operand(&args[1].node);
+                let ap = self.val_as_ptr(av, al);
+                let kp = self.val_as_ptr(kv, kl);
+                let enc = op | (1i64 << 8); // E38(op)
+                let mut chunks = Vec::with_capacity(lanes);
+                for chunk in 0..lanes as i64 {
+                    let a_c = self.emit_load(FtlcTy::V128, FtlcTy::V128, false, self.emit_ptr_add(ap, chunk * 16), 16);
+                    let k_c = self.emit_load(FtlcTy::V128, FtlcTy::V128, false, self.emit_ptr_add(kp, chunk * 16), 16);
+                    let ops = [a_c, k_c];
+                    let res = unsafe {
+                        (self.api.emit_vop)(self.ftlc_fn, self.cur_bb, FtlcTy::V128 as u8, FtlcTy::I8 as u8, enc, ops.as_ptr(), 2)
+                    };
+                    chunks.push(res);
+                }
+                let align = dst.layout.align.bytes().clamp(1, 16) as u32;
+                for (chunk, res) in chunks.into_iter().enumerate() {
+                    self.emit_store(FtlcTy::V128, self.emit_ptr_add(dst.ptr, chunk as i64 * 16), res, align);
+                }
+                true
+            }
             "llvm.x86.aesni.aesimc" => {
                 let (av, al) = self.lower_operand(&args[0].node);
                 let (a, _) = self.val_as_vec(av, al);

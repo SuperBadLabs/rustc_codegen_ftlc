@@ -17,6 +17,7 @@ extern crate rustc_target;
 mod abi;
 mod allocator;
 mod array_simd;
+mod inline_asm;
 mod intrinsics_ext;
 mod mir_lower;
 mod statics;
@@ -203,11 +204,22 @@ impl CodegenBackend for FtlcCodegenBackend {
         };
 
         // Lower MIR -> FTLC IR on rustc's main thread (self-hosted `0 %fs:` libftlc_backend.so).
-        let lower_items = |items: Vec<(MonoItem<'tcx>, u8, bool)>,
+        let stable_crate_id = tcx
+            .stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
+            .as_u64();
+        let make_cgu_tag = |cgu_name: &str| -> String {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            cgu_name.hash(&mut h);
+            format!("{stable_crate_id:016x}_{:016x}", h.finish())
+        };
+        let lower_items = |cgu_name: &str,
+                           items: Vec<(MonoItem<'tcx>, u8, bool)>,
                            entry_cgu: Option<&CodegenUnit<'tcx>>,
                            force_entry: bool|
          -> CodegenCx<'tcx> {
             let mut cx = CodegenCx::new(tcx, emit_debug_lines, unwind_enabled);
+            cx.asm_cgu_tag = make_cgu_tag(cgu_name);
             cx.is_aarch64 = is_aarch64;
             cx.is_macos = is_macos;
             cx.has_neon = is_aarch64;
@@ -269,7 +281,7 @@ impl CodegenBackend for FtlcCodegenBackend {
             cx
         };
 
-        let make_module = |cgu_name: String, obj_path: PathBuf| CompiledModule {
+        let make_module = |cgu_name: String, obj_path: PathBuf, global_asm_object: Option<PathBuf>| CompiledModule {
             name: cgu_name,
             kind: ModuleKind::Regular,
             object: Some(obj_path),
@@ -277,7 +289,7 @@ impl CodegenBackend for FtlcCodegenBackend {
             bytecode: None,
             assembly: None,
             llvm_ir: None,
-            global_asm_object: None,
+            global_asm_object,
         };
 
         let compile_items = |cgu_name: String,
@@ -285,7 +297,7 @@ impl CodegenBackend for FtlcCodegenBackend {
                              entry_cgu: Option<&CodegenUnit<'tcx>>,
                              force_entry: bool|
          -> CompiledModule {
-            let mut cx = lower_items(items, entry_cgu, force_entry);
+            let mut cx = lower_items(&cgu_name, items, entry_cgu, force_entry);
             let debug_meta = cx.take_debug_meta();
             let obj_bytes = cx
                 .ftlc
@@ -295,7 +307,8 @@ impl CodegenBackend for FtlcCodegenBackend {
             let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
             std::fs::write(&obj_path, &obj_bytes)
                 .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
-            make_module(cgu_name, obj_path)
+            let global_asm_object = inline_asm::assemble_asm_thunks(tcx.sess, &cx.asm_thunks, &obj_path);
+            make_module(cgu_name, obj_path, global_asm_object)
         };
 
         let linkage_to_flags = |linkage: Linkage| -> (u8, bool) {
@@ -341,14 +354,14 @@ impl CodegenBackend for FtlcCodegenBackend {
         } else if use_fork_pool {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
-                let mut active: Vec<(String, PathBuf, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)> = Vec::new();
-                let finish_one = |(name, obj_path, job, debug_meta): (String, PathBuf, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)| -> CompiledModule {
+                let mut active: Vec<(String, PathBuf, Option<PathBuf>, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)> = Vec::new();
+                let finish_one = |(name, obj_path, global_asm_object, job, debug_meta): (String, PathBuf, Option<PathBuf>, ftlc_sys::ForkedCguJob, Option<ftlc_sys::DebugInfoMeta>)| -> CompiledModule {
                     let elf_bytes = job
                         .finish(debug_meta.as_ref())
                         .unwrap_or_else(|e| panic!("FTLC worker failed for CGU {name}: {e}"));
                     std::fs::write(&obj_path, &elf_bytes)
                         .unwrap_or_else(|e| panic!("failed writing {}: {e}", obj_path.display()));
-                    make_module(name, obj_path)
+                    make_module(name, obj_path, global_asm_object)
                 };
                 for cgu in cgus {
                     let cgu_name = cgu.name().as_str().to_string();
@@ -362,17 +375,18 @@ impl CodegenBackend for FtlcCodegenBackend {
                         .collect();
                     let obj_path: PathBuf = output_filenames.temp_path_for_cgu(OutputType::Object, &cgu_name);
                     let tmp_path = obj_path.with_extension("ftlc_tmp");
-                    let mut cx = lower_items(items, Some(cgu), false);
+                    let mut cx = lower_items(&cgu_name, items, Some(cgu), false);
                     let debug_meta = cx.take_debug_meta();
+                    let global_asm_object = inline_asm::assemble_asm_thunks(tcx.sess, &cx.asm_thunks, &obj_path);
                     let job = cx
                         .ftlc
                         .spawn_forked_compile(opt_level, tmp_path)
                         .unwrap_or_else(|e| panic!("FTLC fork failed for CGU {cgu_name}: {e}"));
-                    active.push((cgu_name, obj_path, job, debug_meta));
+                    active.push((cgu_name, obj_path, global_asm_object, job, debug_meta));
                     while active.len() >= max_cgu_workers {
                         let done_idx = active
                             .iter_mut()
-                            .position(|(_, _, j, _)| j.try_reap());
+                            .position(|(_, _, _, j, _)| j.try_reap());
                         if let Some(idx) = done_idx {
                             compiled_modules.push(finish_one(active.remove(idx)));
                         } else {

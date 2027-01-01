@@ -138,6 +138,8 @@ pub struct CodegenCx<'tcx> {
     pub emit_debug_lines: bool,
     pub unwind_enabled: bool,
     pub debug_meta: Option<DebugMetaBuilder>,
+    pub asm_thunks: Vec<String>,
+    pub asm_cgu_tag: String,
 }
 
 impl<'tcx> CodegenCx<'tcx> {
@@ -163,6 +165,8 @@ impl<'tcx> CodegenCx<'tcx> {
             emit_debug_lines,
             unwind_enabled,
             debug_meta: if emit_debug_lines { Some(DebugMetaBuilder::new(tcx)) } else { None },
+            asm_thunks: Vec::new(),
+            asm_cgu_tag: String::new(),
         }
     }
 
@@ -1841,8 +1845,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let last = nfields - 1;
                 let tail_layout = layout.field(self.cx, last);
                 let (tail_sz, tail_al) = self.unsized_size_and_align(tail_layout.ty, tail_layout, meta);
-                let head_sz = self.emit_const(FtlcTy::I64, layout.size.bytes() as i64);
-                let head_al = self.emit_const(FtlcTy::I64, layout.align.bytes() as i64);
+                let field_off = layout.fields.offset(last).bytes() as i64;
+                let head_al_bytes = layout.align.bytes() as i64;
+                if field_off == 0 && head_al_bytes == 1 {
+                    return (tail_sz, tail_al);
+                }
+                let head_sz = self.emit_const(FtlcTy::I64, field_off);
+                let head_al = self.emit_const(FtlcTy::I64, head_al_bytes);
                 let gt = self.emit_binop(BinOp::Ugt, FtlcTy::I32, tail_al, head_al);
                 let total_al = unsafe {
                     (self.api.emit_select)(self.ftlc_fn, self.cur_bb, FtlcTy::I64 as u8, gt, tail_al, head_al)
@@ -3251,7 +3260,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
                 unsafe { (self.api.emit_br)(self.ftlc_fn, self.cur_bb, tbb) };
             }
-            TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+            TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
                 let tmpl_text: String = template
                     .iter()
                     .filter_map(|p| match p {
@@ -3818,13 +3827,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         }
                     }
                 } else {
-                    let has_real_out = operands.iter().any(|op| {
-                        matches!(
-                            op,
-                            mir::InlineAsmOperand::Out { place: Some(_), .. }
-                                | mir::InlineAsmOperand::InOut { out_place: Some(_), .. }
-                        )
-                    });
                     if trimmed.contains("cmovnz") || trimmed.contains("cmovz") {
                         let is_nz = trimmed.contains("cmovnz");
                         if trimmed.starts_with("test ") && operands.len() == 3 {
@@ -4186,21 +4188,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                                 self.store_val_to_ptr(d.ptr, d.layout, Val::Scalar(self.emit_const(dt, 0), dt));
                             }
                         }
-                    } else if has_real_out {
-                        panic!("unsupported InlineAsm with output operand in FTLC backend: `{trimmed}`");
                     } else {
-                        unsafe {
-                            (self.api.emit_atomic)(
-                                self.ftlc_fn,
-                                self.cur_bb,
-                                ftlc_sys::AtomicOp::Fence as u8,
-                                0,
-                                FtlcTy::None as u8,
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                            );
-                        }
+                        crate::inline_asm::lower_inline_asm_thunk(self, template, operands, *options);
                     }
                 }
                 if let Some(&t) = targets.first() {

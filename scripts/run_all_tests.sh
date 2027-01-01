@@ -132,5 +132,76 @@ RUSTC_WRAPPER="" RUSTFLAGS="-Z codegen-backend=$SO -C target-cpu=$CPU" \
     --target-dir "$TMP/host_proc_macro" --quiet
 
 echo "============================================================"
+echo "7. v0.5.2 regression suite (I8/I16 demand, nested DST, asm! thunks + .rlib)"
+echo "============================================================"
+V052_TMP="$TMP/v052"
+mkdir -p "$V052_TMP"
+rustc +nightly --edition 2021 -C opt-level=3 -C target-cpu="$CPU" "$ROOT/tests/v052_regression_tests.rs" -o "$V052_TMP/v052_llvm"
+rustc +nightly --edition 2021 -Z codegen-backend="$SO" -C opt-level=0 -C target-cpu="$CPU" "$ROOT/tests/v052_regression_tests.rs" -o "$V052_TMP/v052_o0"
+rustc +nightly --edition 2021 -Z codegen-backend="$SO" -C opt-level=3 -C target-cpu="$CPU" "$ROOT/tests/v052_regression_tests.rs" -o "$V052_TMP/v052_o3"
+v_l=$("$V052_TMP/v052_llvm")
+v_0=$("$V052_TMP/v052_o0")
+v_3=$("$V052_TMP/v052_o3")
+echo "LLVM: $v_l"
+test "$v_l" = "$v_0" || { echo "FAIL: v052 LLVM != FTLC -O0 ($v_0)"; exit 1; }
+test "$v_l" = "$v_3" || { echo "FAIL: v052 LLVM != FTLC -O3 ($v_3)"; exit 1; }
+echo "--> PASS tests/v052_regression_tests.rs (0 DIFF)"
+
+# Verify out-of-line asm! thunk survives .rlib archiving & cross-crate linking.
+cat > "$V052_TMP/asm_rlib.rs" <<'EOF'
+use std::arch::asm;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+pub fn thunk_sum(mut acc: u64, n: u64, step: u64) -> u64 {
+    unsafe {
+        asm!(
+            "2:",
+            "add {acc}, {step}",
+            "dec {n}",
+            "jnz 2b",
+            acc = inout(reg) acc,
+            n = inout(reg) n => _,
+            step = in(reg) step,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub fn thunk_sum(mut acc: u64, n: u64, step: u64) -> u64 {
+    unsafe {
+        asm!(
+            "2:",
+            "add {acc}, {acc}, {step}",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            acc = inout(reg) acc,
+            n = inout(reg) n => _,
+            step = in(reg) step,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+EOF
+cat > "$V052_TMP/asm_rlib_bin.rs" <<'EOF'
+fn main() {
+    let r = asm_rlib::thunk_sum(std::hint::black_box(11), std::hint::black_box(9), std::hint::black_box(7));
+    println!("{r}");
+}
+EOF
+rustc +nightly --edition 2021 --crate-type=rlib -C opt-level=3 -C target-cpu="$CPU" "$V052_TMP/asm_rlib.rs" -o "$V052_TMP/libasm_rlib_llvm.rlib"
+rustc +nightly --edition 2021 -C opt-level=3 -C target-cpu="$CPU" --extern asm_rlib="$V052_TMP/libasm_rlib_llvm.rlib" "$V052_TMP/asm_rlib_bin.rs" -o "$V052_TMP/asm_rlib_bin_llvm"
+rustc +nightly --edition 2021 --crate-type=rlib -Z codegen-backend="$SO" -C opt-level=3 -C target-cpu="$CPU" "$V052_TMP/asm_rlib.rs" -o "$V052_TMP/libasm_rlib_ftlc.rlib"
+rustc +nightly --edition 2021 -Z codegen-backend="$SO" -C opt-level=3 -C target-cpu="$CPU" --extern asm_rlib="$V052_TMP/libasm_rlib_ftlc.rlib" "$V052_TMP/asm_rlib_bin.rs" -o "$V052_TMP/asm_rlib_bin_ftlc"
+r_l=$("$V052_TMP/asm_rlib_bin_llvm")
+r_f=$("$V052_TMP/asm_rlib_bin_ftlc")
+test "$r_l" = "$r_f" || { echo "FAIL: asm_rlib LLVM ($r_l) != FTLC ($r_f)"; exit 1; }
+echo "--> PASS cross-crate .rlib inline-asm thunk link ($r_f, 0 DIFF)"
+
+echo "============================================================"
 echo "ALL TESTS & FLAGSHIP SMOKE CHECKS PASSED (0 DIFF)"
 echo "============================================================"

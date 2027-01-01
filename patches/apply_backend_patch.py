@@ -3569,4 +3569,19 @@ patch(
             case Op::Add:  case Op::Sub:  case Op::Mul:   case Op::SDiv:""",
 )
 
+# 29. src/ir/extend.cpp: fix drop_undemanded_extensions zero-demand miscompile on Ty::I8/Ty::I16.
+#     Ty::I8 and Ty::I16 values live in 32-bit machine registers; full() returning 0ull and
+#     skipping I8/I16 operands left dem[u->id]==0, deleting needed Op::ZExt8/Op::ZExt16 before shifts.
+#     Returning 0xffffffffull preserves upper-bit demand while still dropping truly dead extensions.
+patch(
+    "src/ir/extend.cpp",
+    "    auto full = [](const Inst* v) { return v->ty == Ty::I64 ? ~0ull : v->ty == Ty::I32 ? 0xffffffffull : 0ull; };",
+    "    auto full = [](const Inst* v) { return v->ty == Ty::I64 ? ~0ull : (v->ty == Ty::I32 || v->ty == Ty::I16 || v->ty == Ty::I8) ? 0xffffffffull : 0ull; };",
+)
+patch(
+    "src/ir/extend.cpp",
+    "            if (id >= n || (o->ty != Ty::I32 && o->ty != Ty::I64)) continue;",
+    "            if (id >= n || (o->ty != Ty::I8 && o->ty != Ty::I16 && o->ty != Ty::I32 && o->ty != Ty::I64)) continue;",
+)
+
 print("All FTLC object-mode backend patches applied cleanly!")
